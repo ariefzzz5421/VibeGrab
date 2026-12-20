@@ -10,6 +10,7 @@ import {
   History,
   Loader2,
   Music2,
+  Video,
   Search,
   Trash2,
   TriangleAlert,
@@ -18,7 +19,10 @@ import {
 import { Logo } from "@/components/logo";
 import { cn, formatBytes, formatDuration } from "@/lib/utils";
 
+type Mode = "audio" | "video";
 type AudioFormat = "mp3" | "m4a" | "wav";
+type VideoFormat = "mp4_1080" | "mp4_720" | "mp4_best" | "webm";
+type DownloadFormat = AudioFormat | VideoFormat;
 
 interface EngineStatus {
   ytDlp: boolean;
@@ -37,7 +41,9 @@ interface VideoInfo {
 interface HistoryItem {
   id: string;
   title: string;
-  format: AudioFormat;
+  type: Mode;
+  format: DownloadFormat;
+  resolution: string;
   sizeBytes: number;
   destination: "browser" | "music";
   at: number;
@@ -50,11 +56,35 @@ type Phase =
   | { kind: "done"; filename: string; saved: boolean }
   | { kind: "error"; message: string };
 
-const FORMATS: { value: AudioFormat; label: string; hint: string }[] = [
+const AUDIO_FORMATS: { value: AudioFormat; label: string; hint: string }[] = [
   { value: "mp3", label: "MP3", hint: "320kbps" },
   { value: "m4a", label: "M4A", hint: "Original" },
   { value: "wav", label: "WAV", hint: "Lossless" },
 ];
+
+const VIDEO_FORMATS: { value: VideoFormat; label: string; hint: string }[] = [
+  { value: "mp4_1080", label: "MP4", hint: "1080p" },
+  { value: "mp4_720", label: "MP4", hint: "720p" },
+  { value: "mp4_best", label: "MP4", hint: "Best" },
+  { value: "webm", label: "WebM", hint: "Best" },
+];
+
+const FORMAT_META: Record<
+  DownloadFormat,
+  { type: Mode; label: string; resolution: string }
+> = {
+  mp3: { type: "audio", label: "MP3 320kbps", resolution: "320kbps" },
+  m4a: { type: "audio", label: "M4A Original", resolution: "Original" },
+  wav: { type: "audio", label: "WAV Lossless", resolution: "Lossless" },
+  mp4_1080: { type: "video", label: "MP4 1080p", resolution: "1080p" },
+  mp4_720: { type: "video", label: "MP4 720p", resolution: "720p" },
+  mp4_best: { type: "video", label: "MP4 Best", resolution: "Best" },
+  webm: { type: "video", label: "WebM", resolution: "Best" },
+};
+
+function isDownloadFormat(value: unknown): value is DownloadFormat {
+  return typeof value === "string" && value in FORMAT_META;
+}
 
 const HISTORY_KEY = "vibegrab-history-v1";
 const SEGMENTS = 24;
@@ -65,13 +95,37 @@ function loadHistory(): HistoryItem[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is HistoryItem =>
-        typeof item === "object" &&
-        item !== null &&
-        typeof (item as HistoryItem).id === "string" &&
-        typeof (item as HistoryItem).title === "string",
-    );
+    return parsed.flatMap((item): HistoryItem[] => {
+      if (
+        typeof item !== "object" ||
+        item === null ||
+        typeof (item as HistoryItem).id !== "string" ||
+        typeof (item as HistoryItem).title !== "string" ||
+        !isDownloadFormat((item as HistoryItem).format)
+      ) {
+        return [];
+      }
+      const stored = item as Partial<HistoryItem> &
+        Pick<HistoryItem, "id" | "title" | "format">;
+      const meta = FORMAT_META[stored.format];
+      return [
+        {
+          id: stored.id,
+          title: stored.title,
+          // History written before video mode existed has no type/resolution.
+          type: stored.type === "video" ? "video" : meta.type,
+          format: stored.format,
+          resolution:
+            typeof stored.resolution === "string" && stored.resolution
+              ? stored.resolution
+              : meta.resolution,
+          sizeBytes:
+            typeof stored.sizeBytes === "number" ? stored.sizeBytes : 0,
+          destination: stored.destination === "music" ? "music" : "browser",
+          at: typeof stored.at === "number" ? stored.at : 0,
+        },
+      ];
+    });
   } catch {
     return [];
   }
@@ -134,7 +188,8 @@ function SegmentedProgress({
 export default function Home() {
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [url, setUrl] = useState("");
-  const [format, setFormat] = useState<AudioFormat>("mp3");
+  const [mode, setMode] = useState<Mode>("audio");
+  const [format, setFormat] = useState<DownloadFormat>("mp3");
   const [saveToMusic, setSaveToMusic] = useState(false);
   const [info, setInfo] = useState<VideoInfo | null>(null);
   const [infoForUrl, setInfoForUrl] = useState("");
@@ -233,7 +288,10 @@ export default function Home() {
         body: JSON.stringify({
           url: url.trim(),
           format,
-          saveToMusic: saveToMusic && status?.hasLocalMusicDir === true,
+          saveToMusic:
+            mode === "audio" &&
+            saveToMusic &&
+            status?.hasLocalMusicDir === true,
         }),
         signal: controller.signal,
       });
@@ -292,7 +350,9 @@ export default function Home() {
                 {
                   id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
                   title: info.title,
+                  type: mode,
                   format,
+                  resolution: FORMAT_META[format].resolution,
                   sizeBytes: event.sizeBytes,
                   destination: event.saved ? "music" : "browser",
                   at: Date.now(),
@@ -325,11 +385,13 @@ export default function Home() {
     phase.kind === "downloading"
       ? phase.stage === "fetching"
         ? "Fetching stream…"
-        : format === "mp3"
-          ? "Converting to MP3…"
-          : format === "wav"
-            ? "Converting to WAV…"
-            : "Extracting M4A…"
+        : mode === "video"
+          ? `Merging video + audio (${FORMAT_META[format].label})…`
+          : format === "mp3"
+            ? "Converting to MP3…"
+            : format === "wav"
+              ? "Converting to WAV…"
+              : "Extracting M4A…"
       : phase.kind === "done"
         ? "Ready"
         : null;
@@ -349,7 +411,7 @@ export default function Home() {
       </header>
 
       <p className="mt-6 text-sm leading-relaxed text-zinc-400">
-        Paste a YouTube link, grab the audio. Everything runs on this machine
+        Paste a YouTube link, grab the audio or video. Everything runs on this machine
         with <span className="font-mono text-zinc-300">yt-dlp</span> +{" "}
         <span className="font-mono text-zinc-300">ffmpeg</span> — nothing is
         uploaded anywhere.
@@ -434,14 +496,58 @@ export default function Home() {
         </div>
       </motion.div>
 
-      {/* Format + destination */}
-      <div className="mt-4 flex min-w-0 flex-wrap items-center gap-3">
+      {/* Mode + format + destination */}
+      <div
+        role="radiogroup"
+        aria-label="Download mode"
+        className="mt-4 flex w-full min-w-0 rounded-xl border border-line bg-surface p-1 sm:w-fit"
+      >
+        {(
+          [
+            { value: "audio", label: "Audio", icon: Music2 },
+            { value: "video", label: "Video", icon: Video },
+          ] as const
+        ).map((option) => {
+          const Icon = option.icon;
+          const selected = mode === option.value;
+          return (
+            <button
+              key={option.value}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              disabled={busy}
+              onClick={() => {
+                setMode(option.value);
+                setFormat(option.value === "audio" ? "mp3" : "mp4_1080");
+                if (option.value === "video") setSaveToMusic(false);
+              }}
+              className={cn(
+                "relative inline-flex min-w-0 flex-1 items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors disabled:opacity-50 sm:flex-none",
+                selected ? "text-zinc-950" : "text-zinc-400 hover:text-zinc-100",
+              )}
+            >
+              {selected && (
+                <motion.span
+                  layoutId="mode-pill"
+                  className="absolute inset-0 rounded-lg bg-emerald-400"
+                  transition={{ type: "spring", bounce: 0.18, duration: 0.45 }}
+                />
+              )}
+              <Icon className="relative h-4 w-4 shrink-0" />
+              <span className="relative">{option.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="mt-3 flex min-w-0 flex-wrap items-center gap-3">
         <div
           role="radiogroup"
-          aria-label="Audio format"
-          className="flex shrink-0 rounded-xl border border-line bg-surface p-1"
+          aria-label={mode === "audio" ? "Audio format" : "Video format"}
+          className="flex max-w-full shrink-0 overflow-x-auto rounded-xl border border-line bg-surface p-1"
         >
-          {FORMATS.map((option) => (
+          {(mode === "audio" ? AUDIO_FORMATS : VIDEO_FORMATS).map((option) => (
             <button
               key={option.value}
               type="button"
@@ -478,6 +584,7 @@ export default function Home() {
           ))}
         </div>
 
+        {mode === "audio" && (
         <button
           type="button"
           role="switch"
@@ -520,6 +627,7 @@ export default function Home() {
             </span>
           </span>
         </button>
+        )}
       </div>
 
       {/* Fetch */}
@@ -593,8 +701,11 @@ export default function Home() {
                   {formatDuration(info.duration)}
                 </span>
                 <span aria-hidden="true" className="shrink-0 text-zinc-600">·</span>
-                <span className="shrink-0 font-mono text-[13px] uppercase">
-                  {format}
+                <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium tracking-widest text-emerald-300">
+                  {mode.toUpperCase()}
+                </span>
+                <span className="shrink-0 font-mono text-[13px]">
+                  {FORMAT_META[format].label}
                 </span>
               </p>
 
@@ -643,7 +754,9 @@ export default function Home() {
                       ? "Grabbing…"
                       : previewStale
                         ? "URL changed — fetch info again"
-                        : `Download Audio · ${format.toUpperCase()}`}
+                        : mode === "video"
+                          ? `Download Video · ${FORMAT_META[format].label}`
+                          : `Download Audio · ${FORMAT_META[format].label}`}
                   </span>
                 </button>
                 {phase.kind === "downloading" && (
@@ -694,17 +807,27 @@ export default function Home() {
                 className="flex min-w-0 items-center gap-3 px-3.5 py-3"
               >
                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-800">
-                  <Music2 className="h-4 w-4 shrink-0 text-emerald-300" />
+                  {item.type === "video" ? (
+                    <Video className="h-4 w-4 shrink-0 text-emerald-300" />
+                  ) : (
+                    <Music2 className="h-4 w-4 shrink-0 text-emerald-300" />
+                  )}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-sm font-medium text-zinc-200">
                     {item.title}
                   </span>
-                  <span className="mt-0.5 block font-mono text-[11px] tabular-nums text-zinc-500">
-                    {item.format.toUpperCase()} · {formatBytes(item.sizeBytes)} ·{" "}
-                    {item.destination === "music"
-                      ? "Saved to Music/"
-                      : "Browser Download"}
+                  <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] tabular-nums text-zinc-500">
+                    <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-medium tracking-widest text-emerald-300">
+                      {item.type.toUpperCase()}
+                    </span>
+                    <span>
+                      {FORMAT_META[item.format].label} · {item.resolution} ·{" "}
+                      {formatBytes(item.sizeBytes)} ·{" "}
+                      {item.destination === "music"
+                        ? "Saved to Music/"
+                        : "Browser Download"}
+                    </span>
                   </span>
                 </span>
                 <button

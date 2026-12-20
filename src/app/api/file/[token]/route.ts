@@ -10,7 +10,8 @@ const CONTENT_TYPES: Record<string, string> = {
   ".mp3": "audio/mpeg",
   ".m4a": "audio/mp4",
   ".wav": "audio/wav",
-  ".webm": "audio/webm",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
   ".opus": "audio/opus",
   ".ogg": "audio/ogg",
 };

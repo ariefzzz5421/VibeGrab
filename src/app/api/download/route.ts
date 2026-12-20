@@ -1,5 +1,5 @@
 import {
-  isAudioFormat,
+  isDownloadFormat,
   parseYouTubeUrl,
   runDownload,
   type DownloadEvent,
@@ -33,13 +33,17 @@ export async function POST(request: Request) {
       { status: 400 },
     );
   }
-  if (!isAudioFormat(body.format)) {
+  if (!isDownloadFormat(body.format)) {
     return Response.json(
-      { error: "Format must be one of: mp3, m4a, wav." },
+      {
+        error:
+          "Format must be one of: mp3, m4a, wav, mp4_1080, mp4_720, mp4_best, webm.",
+      },
       { status: 400 },
     );
   }
 
+  const format = body.format;
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -54,7 +58,7 @@ export async function POST(request: Request) {
         await runDownload({
           canonicalUrl: parsed.canonicalUrl,
           videoId: parsed.id,
-          format: body.format as "mp3" | "m4a" | "wav",
+          format,
           saveToMusic: body.saveToMusic === true,
           emit,
         });

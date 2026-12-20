@@ -21,6 +21,31 @@ import path from "node:path";
 export const AUDIO_FORMATS = ["mp3", "m4a", "wav"] as const;
 export type AudioFormat = (typeof AUDIO_FORMATS)[number];
 
+export const VIDEO_FORMATS = [
+  "mp4_1080",
+  "mp4_720",
+  "mp4_best",
+  "webm",
+] as const;
+export type VideoFormat = (typeof VIDEO_FORMATS)[number];
+
+export const DOWNLOAD_FORMATS = [...AUDIO_FORMATS, ...VIDEO_FORMATS] as const;
+export type DownloadFormat = (typeof DOWNLOAD_FORMATS)[number];
+
+const OUTPUT_EXTENSIONS: Record<DownloadFormat, string> = {
+  mp3: "mp3",
+  m4a: "m4a",
+  wav: "wav",
+  mp4_1080: "mp4",
+  mp4_720: "mp4",
+  mp4_best: "mp4",
+  webm: "webm",
+};
+
+export function outputExtension(format: DownloadFormat): string {
+  return OUTPUT_EXTENSIONS[format];
+}
+
 const ALLOWED_HOSTS = new Set([
   "youtube.com",
   "www.youtube.com",
@@ -72,6 +97,17 @@ export function isAudioFormat(value: unknown): value is AudioFormat {
     typeof value === "string" &&
     (AUDIO_FORMATS as readonly string[]).includes(value)
   );
+}
+
+export function isVideoFormat(value: unknown): value is VideoFormat {
+  return (
+    typeof value === "string" &&
+    (VIDEO_FORMATS as readonly string[]).includes(value)
+  );
+}
+
+export function isDownloadFormat(value: unknown): value is DownloadFormat {
+  return isAudioFormat(value) || isVideoFormat(value);
 }
 
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
@@ -305,7 +341,7 @@ export function claimPendingFile(token: string): PendingFile | null {
 
 function ytDlpDownloadArgs(
   canonicalUrl: string,
-  format: AudioFormat,
+  format: DownloadFormat,
   outputTemplate: string,
 ): string[] {
   const base = [
@@ -329,6 +365,37 @@ function ytDlpDownloadArgs(
   }
   if (format === "wav") {
     return [...base, "-x", "--audio-format", "wav", canonicalUrl];
+  }
+  if (format === "mp4_1080" || format === "mp4_720") {
+    const maxHeight = format === "mp4_1080" ? 1080 : 720;
+    return [
+      ...base,
+      "-f",
+      `bv*[height<=${maxHeight}][ext=mp4]+ba[ext=m4a]/bv*[height<=${maxHeight}]+ba/b[height<=${maxHeight}][ext=mp4]/b[height<=${maxHeight}]`,
+      "--merge-output-format",
+      "mp4",
+      canonicalUrl,
+    ];
+  }
+  if (format === "mp4_best") {
+    return [
+      ...base,
+      "-f",
+      "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b",
+      "--merge-output-format",
+      "mp4",
+      canonicalUrl,
+    ];
+  }
+  if (format === "webm") {
+    return [
+      ...base,
+      "-f",
+      "bv*[ext=webm]+ba[ext=webm]/bv*+ba/b",
+      "--merge-output-format",
+      "webm",
+      canonicalUrl,
+    ];
   }
   // m4a: prefer the original AAC stream; fall back to extraction.
   return [
@@ -363,13 +430,16 @@ async function uniqueDestination(
 export async function runDownload(options: {
   canonicalUrl: string;
   videoId: string;
-  format: AudioFormat;
+  format: DownloadFormat;
   saveToMusic: boolean;
   emit: (event: DownloadEvent) => void;
 }): Promise<void> {
   const { canonicalUrl, videoId, format, saveToMusic, emit } = options;
-  const musicDir = saveToMusic ? localMusicDir() : null;
-  if (saveToMusic && !(await hasLocalMusicDir())) {
+  // The Music folder destination is audio-only; video always goes to the
+  // browser download, even if a stale client sends saveToMusic=true.
+  const wantsMusic = saveToMusic && isAudioFormat(format);
+  const musicDir = wantsMusic ? localMusicDir() : null;
+  if (wantsMusic && !(await hasLocalMusicDir())) {
     emit({
       type: "error",
       message:
@@ -389,7 +459,8 @@ export async function runDownload(options: {
 
   const tempDir = await fs.mkdtemp(/*turbopackIgnore: true*/ path.join(os.tmpdir(), "vibegrab-"));
   const outputTemplate = path.join(tempDir, `${videoId}.%(ext)s`);
-  const filename = `${sanitizeFilename(info.title, videoId)}.${format}`;
+  const extension = outputExtension(format);
+  const filename = `${sanitizeFilename(info.title, videoId)}.${extension}`;
 
   const cleanup = () =>
     fs.rm(/*turbopackIgnore: true*/ tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -426,7 +497,10 @@ export async function runDownload(options: {
       }
       if (
         !convertingSent &&
-        (line.includes("[ExtractAudio]") || line.includes("[ffmpeg]"))
+        (line.includes("[ExtractAudio]") ||
+          line.includes("[Merger]") ||
+          line.includes("[VideoConvertor]") ||
+          line.includes("[ffmpeg]"))
       ) {
         convertingSent = true;
         emit({ type: "stage", stage: "converting" });
@@ -467,16 +541,16 @@ export async function runDownload(options: {
         const produced = (await fs.readdir(/*turbopackIgnore: true*/ tempDir)).filter((name) =>
           name.startsWith(`${videoId}.`),
         );
-        const audioFile =
-          produced.find((name) => name.endsWith(`.${format}`)) ?? produced[0];
-        if (!audioFile) {
-          throw new YtError("yt-dlp finished but produced no audio file.");
+        const producedFile =
+          produced.find((name) => name.endsWith(`.${extension}`)) ?? produced[0];
+        if (!producedFile) {
+          throw new YtError("yt-dlp finished but produced no media file.");
         }
-        const filePath = path.join(tempDir, audioFile);
+        const filePath = path.join(tempDir, producedFile);
         const { size } = await fs.stat(/*turbopackIgnore: true*/ filePath);
-        const finalName = audioFile.endsWith(`.${format}`)
+        const finalName = producedFile.endsWith(`.${extension}`)
           ? filename
-          : `${sanitizeFilename(info.title, videoId)}${path.extname(audioFile)}`;
+          : `${sanitizeFilename(info.title, videoId)}${path.extname(producedFile)}`;
 
         if (musicDir) {
           const destination = await uniqueDestination(musicDir, finalName);
