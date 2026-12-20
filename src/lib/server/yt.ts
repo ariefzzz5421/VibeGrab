@@ -18,12 +18,22 @@ import path from "node:path";
  *   inside the configured music directory (path traversal safe).
  */
 
-export const AUDIO_FORMATS = ["mp3", "m4a", "wav"] as const;
+export const AUDIO_FORMATS = [
+  "m4a_original",
+  "mp3_128",
+  "mp3_256",
+  "mp3_320",
+  // Legacy aliases kept so older clients/history keep working.
+  "mp3",
+  "m4a",
+  "wav",
+] as const;
 export type AudioFormat = (typeof AUDIO_FORMATS)[number];
 
 export const VIDEO_FORMATS = [
-  "mp4_1080",
+  "mp4_360",
   "mp4_720",
+  "mp4_1080",
   "mp4_best",
   "webm",
 ] as const;
@@ -33,11 +43,16 @@ export const DOWNLOAD_FORMATS = [...AUDIO_FORMATS, ...VIDEO_FORMATS] as const;
 export type DownloadFormat = (typeof DOWNLOAD_FORMATS)[number];
 
 const OUTPUT_EXTENSIONS: Record<DownloadFormat, string> = {
+  m4a_original: "m4a",
+  mp3_128: "mp3",
+  mp3_256: "mp3",
+  mp3_320: "mp3",
   mp3: "mp3",
   m4a: "m4a",
   wav: "wav",
-  mp4_1080: "mp4",
+  mp4_360: "mp4",
   mp4_720: "mp4",
+  mp4_1080: "mp4",
   mp4_best: "mp4",
   webm: "webm",
 };
@@ -227,12 +242,107 @@ function friendlyYtDlpError(stderr: string): YtError {
   );
 }
 
+export type PresetFormat =
+  | "m4a_original"
+  | "mp3_128"
+  | "mp3_256"
+  | "mp3_320"
+  | "mp4_360"
+  | "mp4_720"
+  | "mp4_1080";
+
 export interface VideoInfo {
   id: string;
   title: string;
   uploader: string;
   duration: number | null;
   thumbnail: string | null;
+  /** Estimated bytes per preset; null when yt-dlp gives no usable size/bitrate. */
+  estimates: Record<PresetFormat, number | null>;
+}
+
+interface RawFormat {
+  ext?: unknown;
+  height?: unknown;
+  vcodec?: unknown;
+  acodec?: unknown;
+  abr?: unknown;
+  tbr?: unknown;
+  filesize?: unknown;
+  filesize_approx?: unknown;
+}
+
+function num(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : null;
+}
+
+function streamBytes(format: RawFormat, duration: number | null): number | null {
+  const size = num(format.filesize) ?? num(format.filesize_approx);
+  if (size) return Math.round(size);
+  const bitrate = num(format.tbr) ?? num(format.abr);
+  if (bitrate && duration) return Math.round((bitrate * 1000 * duration) / 8);
+  return null;
+}
+
+function estimateSizes(
+  rawFormats: unknown,
+  duration: number | null,
+): Record<PresetFormat, number | null> {
+  const formats = Array.isArray(rawFormats)
+    ? (rawFormats as RawFormat[])
+    : [];
+  const mp3 = (kbps: number) =>
+    duration ? Math.round(((kbps * 1000) / 8) * duration) : null;
+
+  const audioOnly = formats.filter(
+    (f) => f.vcodec === "none" || f.vcodec == null,
+  );
+  const m4aCandidates = audioOnly
+    .filter((f) => f.ext === "m4a")
+    .sort((a, b) => (num(b.abr) ?? 0) - (num(a.abr) ?? 0));
+  const bestAudio =
+    m4aCandidates[0] ??
+    [...audioOnly].sort((a, b) => (num(b.abr) ?? 0) - (num(a.abr) ?? 0))[0];
+  const audioBytes = bestAudio ? streamBytes(bestAudio, duration) : null;
+
+  const videoEstimate = (maxHeight: number): number | null => {
+    const candidates = formats
+      .filter((f) => {
+        const height = num(f.height);
+        return (
+          height !== null &&
+          height <= maxHeight &&
+          f.vcodec !== "none" &&
+          f.vcodec != null
+        );
+      })
+      .sort((a, b) => {
+        const heightDiff = (num(b.height) ?? 0) - (num(a.height) ?? 0);
+        if (heightDiff !== 0) return heightDiff;
+        const aMp4 = a.ext === "mp4" ? 1 : 0;
+        const bMp4 = b.ext === "mp4" ? 1 : 0;
+        if (aMp4 !== bMp4) return bMp4 - aMp4;
+        return (num(b.tbr) ?? 0) - (num(a.tbr) ?? 0);
+      });
+    const best = candidates[0];
+    if (!best) return null;
+    const videoBytes = streamBytes(best, duration);
+    if (!videoBytes) return null;
+    const hasAudio = best.acodec !== "none" && best.acodec != null;
+    return hasAudio ? videoBytes : videoBytes + (audioBytes ?? 0);
+  };
+
+  return {
+    m4a_original: audioBytes,
+    mp3_128: mp3(128),
+    mp3_256: mp3(256),
+    mp3_320: mp3(320),
+    mp4_360: videoEstimate(360),
+    mp4_720: videoEstimate(720),
+    mp4_1080: videoEstimate(1080),
+  };
 }
 
 export function fetchVideoInfo(canonicalUrl: string): Promise<VideoInfo> {
@@ -277,14 +387,16 @@ export function fetchVideoInfo(canonicalUrl: string): Promise<VideoInfo> {
       }
       try {
         const json = JSON.parse(stdout) as Record<string, unknown>;
+        const duration =
+          typeof json.duration === "number" ? json.duration : null;
         resolve({
           id: String(json.id ?? ""),
           title: String(json.title ?? "Untitled"),
           uploader: String(json.uploader ?? json.channel ?? "Unknown channel"),
-          duration:
-            typeof json.duration === "number" ? json.duration : null,
+          duration,
           thumbnail:
             typeof json.thumbnail === "string" ? json.thumbnail : null,
+          estimates: estimateSizes(json.formats, duration),
         });
       } catch {
         reject(new YtError("Could not parse video metadata from yt-dlp."));
@@ -352,22 +464,38 @@ function ytDlpDownloadArgs(
     "-o",
     outputTemplate,
   ];
-  if (format === "mp3") {
+  if (
+    format === "mp3" ||
+    format === "mp3_128" ||
+    format === "mp3_256" ||
+    format === "mp3_320"
+  ) {
+    const quality =
+      format === "mp3_128"
+        ? "128K"
+        : format === "mp3_256"
+          ? "256K"
+          : "320K";
     return [
       ...base,
       "-x",
       "--audio-format",
       "mp3",
       "--audio-quality",
-      "0", // best VBR ≈ 320kbps
+      quality,
       canonicalUrl,
     ];
   }
   if (format === "wav") {
     return [...base, "-x", "--audio-format", "wav", canonicalUrl];
   }
-  if (format === "mp4_1080" || format === "mp4_720") {
-    const maxHeight = format === "mp4_1080" ? 1080 : 720;
+  if (
+    format === "mp4_360" ||
+    format === "mp4_720" ||
+    format === "mp4_1080"
+  ) {
+    const maxHeight =
+      format === "mp4_360" ? 360 : format === "mp4_720" ? 720 : 1080;
     return [
       ...base,
       "-f",

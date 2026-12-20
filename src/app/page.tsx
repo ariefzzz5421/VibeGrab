@@ -20,9 +20,22 @@ import { Logo } from "@/components/logo";
 import { cn, formatBytes, formatDuration } from "@/lib/utils";
 
 type Mode = "audio" | "video";
-type AudioFormat = "mp3" | "m4a" | "wav";
-type VideoFormat = "mp4_1080" | "mp4_720" | "mp4_best" | "webm";
-type DownloadFormat = AudioFormat | VideoFormat;
+type PresetFormat =
+  | "m4a_original"
+  | "mp3_128"
+  | "mp3_256"
+  | "mp3_320"
+  | "mp4_360"
+  | "mp4_720"
+  | "mp4_1080";
+// Legacy values may still exist in stored history.
+type DownloadFormat =
+  | PresetFormat
+  | "mp3"
+  | "m4a"
+  | "wav"
+  | "mp4_best"
+  | "webm";
 
 interface EngineStatus {
   ytDlp: boolean;
@@ -36,6 +49,7 @@ interface VideoInfo {
   uploader: string;
   duration: number | null;
   thumbnail: string | null;
+  estimates: Record<PresetFormat, number | null>;
 }
 
 interface HistoryItem {
@@ -52,32 +66,48 @@ interface HistoryItem {
 type Phase =
   | { kind: "idle" }
   | { kind: "fetching-info" }
-  | { kind: "downloading"; stage: "fetching" | "converting"; percent: number }
-  | { kind: "done"; filename: string; saved: boolean }
+  | {
+      kind: "downloading";
+      format: PresetFormat;
+      stage: "fetching" | "converting";
+      percent: number;
+    }
+  | { kind: "done"; format: PresetFormat; filename: string; saved: boolean }
   | { kind: "error"; message: string };
 
-const AUDIO_FORMATS: { value: AudioFormat; label: string; hint: string }[] = [
-  { value: "mp3", label: "MP3", hint: "320kbps" },
-  { value: "m4a", label: "M4A", hint: "Original" },
-  { value: "wav", label: "WAV", hint: "Lossless" },
+interface PresetRow {
+  value: PresetFormat;
+  badge: string;
+  quality: string;
+}
+
+const AUDIO_ROWS: PresetRow[] = [
+  { value: "m4a_original", badge: "M4A", quality: "Original" },
+  { value: "mp3_128", badge: "MP3", quality: "128 kbps" },
+  { value: "mp3_256", badge: "MP3", quality: "256 kbps" },
+  { value: "mp3_320", badge: "MP3", quality: "320 kbps" },
 ];
 
-const VIDEO_FORMATS: { value: VideoFormat; label: string; hint: string }[] = [
-  { value: "mp4_1080", label: "MP4", hint: "1080p" },
-  { value: "mp4_720", label: "MP4", hint: "720p" },
-  { value: "mp4_best", label: "MP4", hint: "Best" },
-  { value: "webm", label: "WebM", hint: "Best" },
+const VIDEO_ROWS: PresetRow[] = [
+  { value: "mp4_360", badge: "MP4", quality: "360p" },
+  { value: "mp4_720", badge: "MP4", quality: "720p" },
+  { value: "mp4_1080", badge: "MP4", quality: "1080p" },
 ];
 
 const FORMAT_META: Record<
   DownloadFormat,
   { type: Mode; label: string; resolution: string }
 > = {
+  m4a_original: { type: "audio", label: "M4A Original", resolution: "Original" },
+  mp3_128: { type: "audio", label: "MP3 128 kbps", resolution: "128 kbps" },
+  mp3_256: { type: "audio", label: "MP3 256 kbps", resolution: "256 kbps" },
+  mp3_320: { type: "audio", label: "MP3 320 kbps", resolution: "320 kbps" },
+  mp4_360: { type: "video", label: "MP4 360p", resolution: "360p" },
+  mp4_720: { type: "video", label: "MP4 720p", resolution: "720p" },
+  mp4_1080: { type: "video", label: "MP4 1080p", resolution: "1080p" },
   mp3: { type: "audio", label: "MP3 320kbps", resolution: "320kbps" },
   m4a: { type: "audio", label: "M4A Original", resolution: "Original" },
   wav: { type: "audio", label: "WAV Lossless", resolution: "Lossless" },
-  mp4_1080: { type: "video", label: "MP4 1080p", resolution: "1080p" },
-  mp4_720: { type: "video", label: "MP4 720p", resolution: "720p" },
   mp4_best: { type: "video", label: "MP4 Best", resolution: "Best" },
   webm: { type: "video", label: "WebM", resolution: "Best" },
 };
@@ -188,8 +218,6 @@ function SegmentedProgress({
 export default function Home() {
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [url, setUrl] = useState("");
-  const [mode, setMode] = useState<Mode>("audio");
-  const [format, setFormat] = useState<DownloadFormat>("mp3");
   const [saveToMusic, setSaveToMusic] = useState(false);
   const [info, setInfo] = useState<VideoInfo | null>(null);
   const [infoForUrl, setInfoForUrl] = useState("");
@@ -274,10 +302,10 @@ export default function Home() {
     }
   }
 
-  async function handleDownload() {
+  async function handleDownload(format: PresetFormat) {
     if (!info || previewStale) return;
     setNotice(null);
-    setPhase({ kind: "downloading", stage: "fetching", percent: 0 });
+    setPhase({ kind: "downloading", format, stage: "fetching", percent: 0 });
     const controller = new AbortController();
     abortRef.current = controller;
 
@@ -289,7 +317,7 @@ export default function Home() {
           url: url.trim(),
           format,
           saveToMusic:
-            mode === "audio" &&
+            FORMAT_META[format].type === "audio" &&
             saveToMusic &&
             status?.hasLocalMusicDir === true,
         }),
@@ -328,11 +356,12 @@ export default function Home() {
           if (event.type === "stage" && event.stage === "fetching") {
             setPhase({
               kind: "downloading",
+              format,
               stage: "fetching",
               percent: event.percent * 0.8,
             });
           } else if (event.type === "stage" && event.stage === "converting") {
-            setPhase({ kind: "downloading", stage: "converting", percent: 88 });
+            setPhase({ kind: "downloading", format, stage: "converting", percent: 88 });
           } else if (event.type === "error") {
             throw new Error(event.message);
           } else if (event.type === "done") {
@@ -350,7 +379,7 @@ export default function Home() {
                 {
                   id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
                   title: info.title,
-                  type: mode,
+                  type: FORMAT_META[format].type,
                   format,
                   resolution: FORMAT_META[format].resolution,
                   sizeBytes: event.sizeBytes,
@@ -362,6 +391,7 @@ export default function Home() {
             );
             setPhase({
               kind: "done",
+              format,
               filename: event.filename,
               saved: event.saved,
             });
@@ -385,19 +415,17 @@ export default function Home() {
     phase.kind === "downloading"
       ? phase.stage === "fetching"
         ? "Fetching stream…"
-        : mode === "video"
-          ? `Merging video + audio (${FORMAT_META[format].label})…`
-          : format === "mp3"
+        : FORMAT_META[phase.format].type === "video"
+          ? `Merging video + audio (${FORMAT_META[phase.format].label})…`
+          : phase.format.startsWith("mp3")
             ? "Converting to MP3…"
-            : format === "wav"
-              ? "Converting to WAV…"
-              : "Extracting M4A…"
+            : "Extracting M4A…"
       : phase.kind === "done"
         ? "Ready"
         : null;
 
   return (
-    <main className="mx-auto flex min-h-dvh w-full max-w-2xl min-w-0 flex-col px-4 py-6 sm:px-6 sm:py-10">
+    <main className="mx-auto flex min-h-dvh w-full max-w-5xl min-w-0 flex-col px-4 py-6 sm:px-6 sm:py-10">
       {/* Header */}
       <header className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-3">
         <Logo className="min-w-0" />
@@ -496,140 +524,6 @@ export default function Home() {
         </div>
       </motion.div>
 
-      {/* Mode + format + destination */}
-      <div
-        role="radiogroup"
-        aria-label="Download mode"
-        className="mt-4 flex w-full min-w-0 rounded-xl border border-line bg-surface p-1 sm:w-fit"
-      >
-        {(
-          [
-            { value: "audio", label: "Audio", icon: Music2 },
-            { value: "video", label: "Video", icon: Video },
-          ] as const
-        ).map((option) => {
-          const Icon = option.icon;
-          const selected = mode === option.value;
-          return (
-            <button
-              key={option.value}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              disabled={busy}
-              onClick={() => {
-                setMode(option.value);
-                setFormat(option.value === "audio" ? "mp3" : "mp4_1080");
-                if (option.value === "video") setSaveToMusic(false);
-              }}
-              className={cn(
-                "relative inline-flex min-w-0 flex-1 items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors disabled:opacity-50 sm:flex-none",
-                selected ? "text-zinc-950" : "text-zinc-400 hover:text-zinc-100",
-              )}
-            >
-              {selected && (
-                <motion.span
-                  layoutId="mode-pill"
-                  className="absolute inset-0 rounded-lg bg-emerald-400"
-                  transition={{ type: "spring", bounce: 0.18, duration: 0.45 }}
-                />
-              )}
-              <Icon className="relative h-4 w-4 shrink-0" />
-              <span className="relative">{option.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="mt-3 flex min-w-0 flex-wrap items-center gap-3">
-        <div
-          role="radiogroup"
-          aria-label={mode === "audio" ? "Audio format" : "Video format"}
-          className="flex max-w-full shrink-0 overflow-x-auto rounded-xl border border-line bg-surface p-1"
-        >
-          {(mode === "audio" ? AUDIO_FORMATS : VIDEO_FORMATS).map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              role="radio"
-              aria-checked={format === option.value}
-              disabled={busy}
-              onClick={() => setFormat(option.value)}
-              className={cn(
-                "relative rounded-lg px-3 py-2 text-left transition-colors disabled:opacity-50",
-                format === option.value
-                  ? "text-zinc-950"
-                  : "text-zinc-400 hover:text-zinc-100",
-              )}
-            >
-              {format === option.value && (
-                <motion.span
-                  layoutId="format-pill"
-                  className="absolute inset-0 rounded-lg bg-emerald-400"
-                  transition={{ type: "spring", bounce: 0.18, duration: 0.45 }}
-                />
-              )}
-              <span className="relative block text-sm font-semibold leading-none">
-                {option.label}
-              </span>
-              <span
-                className={cn(
-                  "relative mt-1 block font-mono text-[10px] leading-none",
-                  format === option.value ? "text-zinc-800" : "text-zinc-600",
-                )}
-              >
-                {option.hint}
-              </span>
-            </button>
-          ))}
-        </div>
-
-        {mode === "audio" && (
-        <button
-          type="button"
-          role="switch"
-          aria-checked={saveToMusic}
-          disabled={busy || status?.hasLocalMusicDir !== true}
-          onClick={() => setSaveToMusic((value) => !value)}
-          title={
-            status?.hasLocalMusicDir
-              ? "Save straight into your local Music folder"
-              : "Set LOCAL_MUSIC_DIR in .env.local to enable"
-          }
-          className="inline-flex min-w-0 items-center gap-2.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-left disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <span
-            className={cn(
-              "relative h-5 w-9 shrink-0 rounded-full transition-colors",
-              saveToMusic ? "bg-emerald-400" : "bg-zinc-700",
-            )}
-          >
-            <motion.span
-              layout
-              transition={{ type: "spring", bounce: 0.25, duration: 0.35 }}
-              className={cn(
-                "absolute top-0.5 h-4 w-4 rounded-full bg-zinc-100",
-                saveToMusic ? "right-0.5" : "left-0.5",
-              )}
-            />
-          </span>
-          <span className="min-w-0">
-            <span className="flex items-center gap-1.5 text-sm font-medium text-zinc-200">
-              <FolderDown className="h-4 w-4 shrink-0" />
-              Save to Music folder
-            </span>
-            <span className="mt-0.5 block truncate font-mono text-[10px] text-zinc-500">
-              {status === null
-                ? "Checking LOCAL_MUSIC_DIR…"
-                : status.hasLocalMusicDir
-                  ? "LOCAL_MUSIC_DIR detected"
-                  : "Set LOCAL_MUSIC_DIR in .env.local"}
-            </span>
-          </span>
-        </button>
-        )}
-      </div>
-
       {/* Fetch */}
       <button
         type="button"
@@ -663,7 +557,7 @@ export default function Home() {
         </p>
       )}
 
-      {/* Preview + download */}
+      {/* Result: instant two-column download list */}
       <AnimatePresence mode="wait">
         {info && (
           <motion.section
@@ -672,103 +566,169 @@ export default function Home() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
             transition={{ duration: 0.25 }}
-            className="mt-5 min-w-0 overflow-hidden rounded-2xl border border-line bg-surface"
+            className="mt-5 grid min-w-0 grid-cols-1 gap-5 rounded-2xl border border-line bg-surface p-4 sm:p-5 md:grid-cols-12"
           >
-            <div className="aspect-video w-full overflow-hidden bg-zinc-900">
-              {info.thumbnail ? (
-                // Plain img: thumbnail hosts vary and this is a local tool.
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={info.thumbnail}
-                  alt=""
-                  className="h-full w-full object-cover"
-                  loading="lazy"
-                />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center">
-                  <Music2 className="h-10 w-10 shrink-0 text-zinc-700" />
-                </div>
-              )}
-            </div>
-            <div className="min-w-0 p-4">
-              <h2 className="min-w-0 text-base font-semibold leading-snug text-zinc-100">
+            {/* Left: thumbnail + meta */}
+            <div className="min-w-0 md:col-span-5">
+              <div className="aspect-video w-full overflow-hidden rounded-lg bg-zinc-900">
+                {info.thumbnail ? (
+                  // Plain img: thumbnail hosts vary and this is a local tool.
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={info.thumbnail}
+                    alt=""
+                    className="h-full w-full object-cover"
+                    loading="lazy"
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center">
+                    <Music2 className="h-10 w-10 shrink-0 text-zinc-700" />
+                  </div>
+                )}
+              </div>
+              <h2 className="mt-3 min-w-0 text-base font-semibold leading-snug text-zinc-100">
                 {info.title}
               </h2>
-              <p className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm text-zinc-400">
+              <p className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 text-sm text-zinc-400">
                 <span className="min-w-0 truncate">{info.uploader}</span>
-                <span aria-hidden="true" className="shrink-0 text-zinc-600">·</span>
-                <span className="shrink-0 font-mono text-[13px] tabular-nums">
+                <span className="shrink-0 rounded-full border border-line bg-zinc-900 px-2 py-0.5 font-mono text-[11px] tabular-nums text-zinc-300">
                   {formatDuration(info.duration)}
-                </span>
-                <span aria-hidden="true" className="shrink-0 text-zinc-600">·</span>
-                <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium tracking-widest text-emerald-300">
-                  {mode.toUpperCase()}
-                </span>
-                <span className="shrink-0 font-mono text-[13px]">
-                  {FORMAT_META[format].label}
                 </span>
               </p>
 
-              {(phase.kind === "downloading" || phase.kind === "done") && (
-                <div className="mt-4 min-w-0">
-                  <div className="mb-2 flex min-w-0 items-baseline justify-between gap-3">
-                    <span className="min-w-0 truncate font-mono text-[11px] tracking-wide text-zinc-400">
-                      {stageLabel}
-                    </span>
-                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-emerald-300">
-                      {phase.kind === "done"
-                        ? "100%"
-                        : `${Math.round(phase.percent)}%`}
-                    </span>
-                  </div>
-                  <SegmentedProgress
-                    percent={phase.kind === "done" ? 100 : phase.percent}
-                    active={phase.kind === "downloading"}
-                  />
-                  {phase.kind === "done" && (
-                    <p className="mt-2 min-w-0 truncate text-sm text-emerald-300">
-                      {phase.saved
-                        ? `Saved to Music folder: ${phase.filename}`
-                        : `Downloaded: ${phase.filename}`}
-                    </p>
-                  )}
-                </div>
-              )}
-
-              <div className="mt-4 flex min-w-0 gap-2">
+              {status?.hasLocalMusicDir === true && (
                 <button
                   type="button"
-                  onClick={() => void handleDownload()}
-                  disabled={busy || previewStale || engineMissing}
-                  className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-400 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-300 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+                  role="switch"
+                  aria-checked={saveToMusic}
+                  disabled={busy}
+                  onClick={() => setSaveToMusic((value) => !value)}
+                  title="Audio downloads save straight into your local Music folder"
+                  className="mt-4 inline-flex min-w-0 items-center gap-2.5 rounded-xl border border-line bg-zinc-900/60 px-3 py-2.5 text-left disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {phase.kind === "downloading" ? (
-                    <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-                  ) : phase.kind === "done" ? (
-                    <Check className="h-4 w-4 shrink-0" />
-                  ) : (
-                    <Download className="h-4 w-4 shrink-0" />
-                  )}
-                  <span className="truncate">
-                    {phase.kind === "downloading"
-                      ? "Grabbing…"
-                      : previewStale
-                        ? "URL changed — fetch info again"
-                        : mode === "video"
-                          ? `Download Video · ${FORMAT_META[format].label}`
-                          : `Download Audio · ${FORMAT_META[format].label}`}
+                  <span
+                    className={cn(
+                      "relative h-5 w-9 shrink-0 rounded-full transition-colors",
+                      saveToMusic ? "bg-emerald-400" : "bg-zinc-700",
+                    )}
+                  >
+                    <motion.span
+                      layout
+                      transition={{ type: "spring", bounce: 0.25, duration: 0.35 }}
+                      className={cn(
+                        "absolute top-0.5 h-4 w-4 rounded-full bg-zinc-100",
+                        saveToMusic ? "right-0.5" : "left-0.5",
+                      )}
+                    />
+                  </span>
+                  <span className="flex min-w-0 items-center gap-1.5 text-sm font-medium text-zinc-200">
+                    <FolderDown className="h-4 w-4 shrink-0" />
+                    <span className="truncate">Save to Music folder</span>
+                    <span className="shrink-0 font-mono text-[10px] tracking-widest text-zinc-500">
+                      AUDIO
+                    </span>
                   </span>
                 </button>
-                {phase.kind === "downloading" && (
-                  <button
-                    type="button"
-                    onClick={() => abortRef.current?.abort()}
-                    className="inline-flex h-11 shrink-0 items-center rounded-xl border border-line px-4 text-sm font-medium text-zinc-300 transition-colors hover:border-red-500/50 hover:text-red-300"
-                  >
-                    Cancel
-                  </button>
-                )}
-              </div>
+              )}
+
+              {previewStale && (
+                <p className="mt-3 text-sm text-amber-300" role="status">
+                  URL changed — fetch info again to refresh these options.
+                </p>
+              )}
+              {phase.kind === "done" && (
+                <p className="mt-3 min-w-0 truncate text-sm text-emerald-300">
+                  {phase.saved
+                    ? `Saved to Music folder: ${phase.filename}`
+                    : `Downloaded: ${phase.filename}`}
+                </p>
+              )}
+            </div>
+
+            {/* Right: Audio + Video rows, ready to click */}
+            <div className="min-w-0 md:col-span-7">
+              {(
+                [
+                  { title: "Audio", icon: Music2, rows: AUDIO_ROWS },
+                  { title: "Video", icon: Video, rows: VIDEO_ROWS },
+                ] as const
+              ).map((group, groupIndex) => {
+                const GroupIcon = group.icon;
+                return (
+                  <div key={group.title} className={groupIndex > 0 ? "mt-5" : ""}>
+                    <h3 className="flex items-center gap-2 font-mono text-[11px] font-medium tracking-widest text-zinc-500">
+                      <GroupIcon className="h-4 w-4 shrink-0 text-emerald-300" />
+                      {group.title.toUpperCase()}
+                    </h3>
+                    <ul className="mt-2 min-w-0 divide-y divide-line overflow-hidden rounded-xl border border-line bg-zinc-900/40">
+                      {group.rows.map((row) => {
+                        const estimate = info.estimates?.[row.value] ?? null;
+                        const isActive =
+                          phase.kind === "downloading" &&
+                          phase.format === row.value;
+                        const isDone =
+                          phase.kind === "done" && phase.format === row.value;
+                        return (
+                          <li key={row.value} className="min-w-0 px-3 py-2.5">
+                            <div className="flex min-w-0 items-center gap-3">
+                              <span className="shrink-0 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 font-mono text-[11px] font-semibold tracking-wide text-emerald-300">
+                                {row.badge}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate font-mono text-sm tabular-nums text-zinc-200">
+                                {row.quality}
+                              </span>
+                              <span className="shrink-0 font-mono text-[12px] tabular-nums text-zinc-500">
+                                {estimate ? `≈ ${formatBytes(estimate)}` : "—"}
+                              </span>
+                              {isActive && (
+                                <button
+                                  type="button"
+                                  onClick={() => abortRef.current?.abort()}
+                                  className="inline-flex h-9 shrink-0 items-center rounded-lg border border-line px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:border-red-500/50 hover:text-red-300"
+                                >
+                                  Cancel
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void handleDownload(row.value)}
+                                disabled={busy || previewStale || engineMissing}
+                                className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-emerald-400 px-3 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-300 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+                              >
+                                {isActive ? (
+                                  <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                                ) : isDone ? (
+                                  <Check className="h-4 w-4 shrink-0" />
+                                ) : (
+                                  <Download className="h-4 w-4 shrink-0" />
+                                )}
+                                <span className="font-mono tabular-nums">
+                                  {isActive
+                                    ? `${Math.round(phase.percent)}%`
+                                    : isDone
+                                      ? "Done"
+                                      : "Download"}
+                                </span>
+                              </button>
+                            </div>
+                            {isActive && (
+                              <div className="mt-2.5 min-w-0">
+                                <SegmentedProgress
+                                  percent={phase.percent}
+                                  active
+                                />
+                                <p className="mt-1.5 truncate font-mono text-[11px] tracking-wide text-zinc-500">
+                                  {stageLabel}
+                                </p>
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                );
+              })}
             </div>
           </motion.section>
         )}

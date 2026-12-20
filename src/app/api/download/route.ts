@@ -37,7 +37,7 @@ export async function POST(request: Request) {
     return Response.json(
       {
         error:
-          "Format must be one of: mp3, m4a, wav, mp4_1080, mp4_720, mp4_best, webm.",
+          "Format must be one of: m4a_original, mp3_128, mp3_256, mp3_320, mp4_360, mp4_720, mp4_1080.",
       },
       { status: 400 },
     );
