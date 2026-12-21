@@ -16,7 +16,7 @@ export const dynamic = "force-dynamic";
  *   {"type":"error","message":"..."}
  */
 export async function POST(request: Request) {
-  let body: { url?: unknown; format?: unknown; saveToMusic?: unknown };
+  let body: { url?: unknown; format?: unknown; saveToMusic?: unknown; subfolder?: unknown };
   try {
     body = (await request.json()) as typeof body;
   } catch {
@@ -28,7 +28,7 @@ export async function POST(request: Request) {
     return Response.json(
       {
         error:
-          "Paste a valid https YouTube URL (youtube.com, music.youtube.com, or youtu.be).",
+          "Paste a valid https URL from YouTube, SoundCloud, TikTok, or Instagram.",
       },
       { status: 400 },
     );
@@ -60,6 +60,7 @@ export async function POST(request: Request) {
           videoId: parsed.id,
           format,
           saveToMusic: body.saveToMusic === true,
+          subfolder: typeof body.subfolder === "string" ? body.subfolder : null,
           emit,
         });
       } catch (err) {

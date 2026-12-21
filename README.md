@@ -1,6 +1,6 @@
-# VibeGrab — Local YouTube Audio & Video Downloader
+# VibeGrab — Local Audio & Video Downloader
 
-Grab YouTube audio as **MP3 320kbps**, **M4A Original**, or **WAV**, or video as **MP4 1080p**, **MP4 720p**, **MP4 Best**, or **WebM** (video + audio merged by ffmpeg) — 100% locally, with zero ads. VibeGrab is a small Next.js app that shells out to [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and [`ffmpeg`](https://ffmpeg.org/) **on your own machine**. Nothing is uploaded to any server; there are no accounts and no tracking.
+One command bar: search a keyword (YouTube / SoundCloud) or paste a link (YouTube, SoundCloud, TikTok, Instagram). Grab audio as **MP3** (Best Compatibility) or **M4A Original** (Smallest Size) with embedded cover art + artist/title metadata and `Artist - Title` filenames, or video as **MP4**. Playlists load into a checklist with filters and a controlled batch queue (max 2 parallel) that saves into your Music folder subfolder or delivers one ZIP — 100% locally, with zero ads. VibeGrab is a small Next.js app that shells out to [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and [`ffmpeg`](https://ffmpeg.org/) **on your own machine**. Nothing is uploaded to any server; there are no accounts and no tracking.
 
 ## Requirements
 
@@ -38,13 +38,16 @@ Restart the app. In **Audio** mode, the **Save to Music folder** toggle becomes 
 
 ## How it works
 
-- `POST /api/info` — validates the URL against a strict YouTube host allowlist, rebuilds a canonical `watch?v=<id>` URL, and runs `yt-dlp --dump-json --no-playlist` via `spawn` with an argument array (never a shell string).
+- `POST /api/search` / `POST /api/playlist` — keyword search (`ytsearch20:` / `scsearch20:`) and playlist loading via `yt-dlp --flat-playlist --dump-json`, user input always after `--` as a single argv entry.
+- `POST /api/info` — validates the URL against the platform host allowlist (YouTube, SoundCloud, TikTok, Instagram), rebuilds a canonical URL server-side, and runs `yt-dlp --dump-json --no-playlist` via `spawn` with an argument array (never a shell string).
+- `POST /api/zip` — bundles finished batch downloads into one store-only ZIP.
 - `POST /api/download` — streams NDJSON progress events (`fetching` percent from yt-dlp, then `converting`, then `done`) that drive the segmented progress bar. Media is written to a temp directory, then either copied into `LOCAL_MUSIC_DIR` or handed to the browser through a one-time token URL (`GET /api/file/[token]`). Temp files are always cleaned up.
 - Download history is kept in `localStorage` only — no database.
 
 ## Safety notes
 
-- Only `https://` URLs from `youtube.com`, `www.youtube.com`, `m.youtube.com`, `music.youtube.com`, and `youtu.be` are accepted; everything else is rejected before any process starts.
+- Only `https://` URLs from the allowlisted platforms (YouTube incl. `music.youtube.com`/`youtu.be`, SoundCloud, TikTok, Instagram) are accepted; everything else is rejected before any process starts. Query strings/tracking parameters are stripped when the canonical URL is rebuilt.
+- Optional cookies for age/login-gated content: set `YTDLP_COOKIES_FILE=/path/to/cookies.txt` **or** `YTDLP_COOKIES_FROM_BROWSER=chrome` in `.env.local` (server-side only; the browser only sees a `cookies Ready` badge).
 - Formats are allowlisted (`mp3`, `m4a`, `wav`, `mp4_1080`, `mp4_720`, `mp4_best`, `webm`).
 - Filenames are sanitized (Windows-illegal characters and reserved names removed) and writes are verified to stay inside the Music folder.
 - This is a **local tool**. Do not expose it to the public internet — anyone who can reach it can make your machine run yt-dlp. Only download content you have the rights to.

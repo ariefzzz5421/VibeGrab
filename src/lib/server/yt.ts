@@ -71,9 +71,51 @@ const ALLOWED_HOSTS = new Set([
 
 const VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{6,20}$/;
 
+/** Supported platforms (host allowlist). Everything else is rejected. */
+export const PLATFORM_HOSTS: Record<string, string[]> = {
+  youtube: ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"],
+  soundcloud: ["soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"],
+  tiktok: ["tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com", "m.tiktok.com"],
+  instagram: ["instagram.com", "www.instagram.com"],
+};
+const ALL_PLATFORM_HOSTS = new Set(Object.values(PLATFORM_HOSTS).flat());
+
+export function platformForHost(hostname: string): string | null {
+  const host = hostname.toLowerCase();
+  for (const [platform, hosts] of Object.entries(PLATFORM_HOSTS)) {
+    if (hosts.includes(host)) return platform;
+  }
+  return null;
+}
+
+const COOKIE_BROWSERS = new Set([
+  "chrome", "chromium", "firefox", "edge", "brave", "opera", "vivaldi", "safari",
+]);
+
+/**
+ * Optional cookies for age/login-gated content, configured server-side only:
+ *   YTDLP_COOKIES_FILE=/path/to/cookies.txt
+ *   YTDLP_COOKIES_FROM_BROWSER=chrome|firefox|edge|brave|...
+ * Never accepted from the client, never returned to it.
+ */
+export function cookieArgs(): string[] {
+  const file = process.env.YTDLP_COOKIES_FILE?.trim();
+  if (file) return ["--cookies", file];
+  const browser = process.env.YTDLP_COOKIES_FROM_BROWSER?.trim().toLowerCase();
+  if (browser && COOKIE_BROWSERS.has(browser)) {
+    return ["--cookies-from-browser", browser];
+  }
+  return [];
+}
+
+export function cookiesConfigured(): boolean {
+  return cookieArgs().length > 0;
+}
+
 export interface ParsedYouTubeUrl {
   id: string;
-  /** Canonical URL rebuilt from the id — the only URL ever passed to yt-dlp. */
+  platform: string;
+  /** Canonical URL rebuilt server-side — the only URL ever passed to yt-dlp. */
   canonicalUrl: string;
 }
 
@@ -88,7 +130,32 @@ export function parseYouTubeUrl(raw: unknown): ParsedYouTubeUrl | null {
     return null;
   }
   if (url.protocol !== "https:") return null;
-  if (!ALLOWED_HOSTS.has(url.hostname.toLowerCase())) return null;
+  const platform = platformForHost(url.hostname);
+  if (!platform) return null;
+
+  if (platform !== "youtube") {
+    // Rebuild from host + path only: query/fragment (tracking, tokens)
+    // never reach yt-dlp. Path must look like a media page.
+    const pathName = url.pathname.replace(/\/+$/, "");
+    if (!/^\/[A-Za-z0-9._~%/-]+$/.test(pathName) || pathName.length < 2) return null;
+    const segments = pathName.split("/").filter(Boolean);
+    if (platform === "instagram" && !["reel", "reels", "p", "tv"].includes(segments[0] ?? "")) {
+      return null;
+    }
+    if (platform === "tiktok" && segments.length < 1) return null;
+    if (platform === "soundcloud" && segments.length < 2) return null;
+    const host =
+      platform === "soundcloud"
+        ? "soundcloud.com"
+        : platform === "tiktok"
+          ? url.hostname.toLowerCase()
+          : "www.instagram.com";
+    return {
+      id: segments.join("-").slice(0, 80),
+      platform,
+      canonicalUrl: `https://${host}${pathName}`,
+    };
+  }
 
   let id: string | null = null;
   if (url.hostname.toLowerCase() === "youtu.be") {
@@ -103,9 +170,13 @@ export function parseYouTubeUrl(raw: unknown): ParsedYouTubeUrl | null {
 
   return {
     id,
+    platform: "youtube",
     canonicalUrl: `https://www.youtube.com/watch?v=${id}`,
   };
 }
+
+/** Alias: any allowlisted platform URL. */
+export const parseMediaUrl = parseYouTubeUrl;
 
 export function isAudioFormat(value: unknown): value is AudioFormat {
   return (
@@ -138,6 +209,46 @@ export function sanitizeFilename(title: string, fallback: string): string {
     .replace(/[. ]+$/g, "");
   if (!cleaned || WINDOWS_RESERVED.test(cleaned)) return fallback;
   return cleaned;
+}
+
+/** Strip the YouTube Music auto-channel suffix: "X - Topic" -> "X". */
+export function cleanArtist(raw: string): string {
+  return raw.replace(/\s*-\s*Topic\s*$/i, "").trim();
+}
+
+/**
+ * "Artist - Title" filename stem. If the title already starts with the
+ * artist name (common on YouTube), the artist is not duplicated.
+ */
+export function artistTitleStem(artist: string, title: string, fallback: string): string {
+  const cleanTitle = title.trim();
+  const name = cleanArtist(artist);
+  if (!name || /^unknown( channel)?$/i.test(name)) {
+    return sanitizeFilename(cleanTitle, fallback);
+  }
+  const lowerTitle = cleanTitle.toLowerCase();
+  const lowerName = name.toLowerCase();
+  const alreadyPrefixed =
+    lowerTitle === lowerName ||
+    lowerTitle.startsWith(`${lowerName} -`) ||
+    lowerTitle.startsWith(`${lowerName} –`) ||
+    lowerTitle.startsWith(`${lowerName}:`) ||
+    lowerTitle.startsWith(`${lowerName} |`);
+  return sanitizeFilename(
+    alreadyPrefixed ? cleanTitle : `${name} - ${cleanTitle}`,
+    fallback,
+  );
+}
+
+/** Sanitize an optional subfolder inside LOCAL_MUSIC_DIR (no traversal). */
+export function sanitizeSubfolder(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const segments = raw
+    .split(/[\\/]+/)
+    .map((seg) => sanitizeFilename(seg, ""))
+    .filter((seg) => seg && seg !== "." && seg !== "..")
+    .slice(0, 4);
+  return segments.length ? segments.join(path.sep) : null;
 }
 
 /** Absolute path of the optional local Music folder, or null when unset. */
@@ -226,7 +337,7 @@ function friendlyYtDlpError(stderr: string): YtError {
       422,
     );
   }
-  if (text.includes("ffmpeg")) {
+  if (text.includes("ffmpeg") && (text.includes("not found") || text.includes("not installed"))) {
     return new YtError(
       "ffmpeg is required for conversion but was not found in PATH.",
       503,
@@ -255,6 +366,8 @@ export interface VideoInfo {
   id: string;
   title: string;
   uploader: string;
+  /** Uploader with the " - Topic" suffix removed. */
+  artist: string;
   duration: number | null;
   thumbnail: string | null;
   /** Estimated bytes per preset; null when yt-dlp gives no usable size/bitrate. */
@@ -349,7 +462,7 @@ export function fetchVideoInfo(canonicalUrl: string): Promise<VideoInfo> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       "yt-dlp",
-      ["--dump-json", "--no-playlist", "--no-warnings", canonicalUrl],
+      ["--dump-json", "--no-playlist", "--no-warnings", ...cookieArgs(), canonicalUrl],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
     let stdout = "";
@@ -393,6 +506,9 @@ export function fetchVideoInfo(canonicalUrl: string): Promise<VideoInfo> {
           id: String(json.id ?? ""),
           title: String(json.title ?? "Untitled"),
           uploader: String(json.uploader ?? json.channel ?? "Unknown channel"),
+          artist: cleanArtist(
+            String(json.artist ?? json.uploader ?? json.channel ?? "Unknown channel"),
+          ),
           duration,
           thumbnail:
             typeof json.thumbnail === "string" ? json.thumbnail : null,
@@ -451,6 +567,19 @@ export function claimPendingFile(token: string): PendingFile | null {
   return pending;
 }
 
+/** Claim several pending files at once (batch ZIP). All-or-nothing. */
+export function claimPendingFiles(tokens: string[]): PendingFile[] | null {
+  sweepPendingFiles();
+  const claimed: PendingFile[] = [];
+  for (const token of tokens) {
+    const pending = pendingFiles.get(token);
+    if (!pending) return null;
+    claimed.push(pending);
+  }
+  for (const token of tokens) pendingFiles.delete(token);
+  return claimed;
+}
+
 function ytDlpDownloadArgs(
   canonicalUrl: string,
   format: DownloadFormat,
@@ -461,6 +590,7 @@ function ytDlpDownloadArgs(
     "--no-warnings",
     "--newline",
     "--progress",
+    ...cookieArgs(),
     "-o",
     outputTemplate,
   ];
@@ -483,6 +613,11 @@ function ytDlpDownloadArgs(
       "mp3",
       "--audio-quality",
       quality,
+      "--embed-metadata",
+      "--replace-in-metadata",
+      "artist,uploader",
+      "\\s*-\\s*Topic$",
+      "",
       canonicalUrl,
     ];
   }
@@ -533,6 +668,11 @@ function ytDlpDownloadArgs(
     "-x",
     "--audio-format",
     "m4a",
+    "--embed-metadata",
+    "--replace-in-metadata",
+    "artist,uploader",
+    "\\s*-\\s*Topic$",
+    "",
     canonicalUrl,
   ];
 }
@@ -555,14 +695,96 @@ async function uniqueDestination(
   return path.join(dir, `${stem} (${Date.now()})${ext}`);
 }
 
+
+const THUMBNAIL_HOST_SUFFIXES = [
+  ".ytimg.com",
+  ".googleusercontent.com",
+  ".sndcdn.com",
+  ".cdninstagram.com",
+  ".tiktokcdn.com",
+  ".tiktokcdn-us.com",
+];
+
+/**
+ * Embed cover art with ffmpeg directly (yt-dlp's own EmbedThumbnail maps
+ * every stream and fails on M4A files carrying a metadata text stream).
+ * Best-effort: any failure keeps the original file untouched.
+ */
+async function embedCoverArt(
+  filePath: string,
+  thumbnailUrl: string | null,
+  tempDir: string,
+): Promise<void> {
+  if (!thumbnailUrl) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(thumbnailUrl);
+  } catch {
+    return;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    !THUMBNAIL_HOST_SUFFIXES.some((suffix) => parsed.hostname.endsWith(suffix))
+  ) {
+    return;
+  }
+  try {
+    const response = await fetch(parsed, {
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) return;
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length === 0 || bytes.length > 5_000_000) return;
+    const coverPath = path.join(tempDir, "cover.jpg");
+    await fs.writeFile(/*turbopackIgnore: true*/ coverPath, bytes);
+    const ext = path.extname(filePath);
+    const outPath = path.join(tempDir, `covered${ext}`);
+    const ok = await new Promise<boolean>((resolve) => {
+      const child = spawn(
+        "ffmpeg",
+        [
+          "-y", "-v", "error",
+          "-i", filePath,
+          "-i", coverPath,
+          "-map", "0:a",
+          "-map", "1:v",
+          "-c", "copy",
+          "-disposition:v:0", "attached_pic",
+          outPath,
+        ],
+        { stdio: "ignore" },
+      );
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        resolve(false);
+      }, 60_000);
+      child.on("error", () => {
+        clearTimeout(timer);
+        resolve(false);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolve(code === 0);
+      });
+    });
+    if (ok) {
+      await fs.rename(/*turbopackIgnore: true*/ outPath, filePath);
+    }
+  } catch {
+    // Cover art is best-effort; the audio file itself is already valid.
+  }
+}
+
 export async function runDownload(options: {
   canonicalUrl: string;
   videoId: string;
   format: DownloadFormat;
   saveToMusic: boolean;
+  subfolder?: string | null;
   emit: (event: DownloadEvent) => void;
 }): Promise<void> {
   const { canonicalUrl, videoId, format, saveToMusic, emit } = options;
+  const subfolder = sanitizeSubfolder(options.subfolder);
   // The Music folder destination is audio-only; video always goes to the
   // browser download, even if a stale client sends saveToMusic=true.
   const wantsMusic = saveToMusic && isAudioFormat(format);
@@ -586,9 +808,13 @@ export async function runDownload(options: {
   if (!info) return;
 
   const tempDir = await fs.mkdtemp(/*turbopackIgnore: true*/ path.join(os.tmpdir(), "vibegrab-"));
-  const outputTemplate = path.join(tempDir, `${videoId}.%(ext)s`);
+  const safeId = videoId.replace(/[^A-Za-z0-9_-]/g, "_");
+  const outputTemplate = path.join(tempDir, `${safeId}.%(ext)s`);
   const extension = outputExtension(format);
-  const filename = `${sanitizeFilename(info.title, videoId)}.${extension}`;
+  const stem = isAudioFormat(format)
+    ? artistTitleStem(info.artist, info.title, videoId)
+    : sanitizeFilename(info.title, videoId);
+  const filename = `${stem}.${extension}`;
 
   const cleanup = () =>
     fs.rm(/*turbopackIgnore: true*/ tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -667,7 +893,7 @@ export async function runDownload(options: {
       }
       try {
         const produced = (await fs.readdir(/*turbopackIgnore: true*/ tempDir)).filter((name) =>
-          name.startsWith(`${videoId}.`),
+          name.startsWith(`${safeId}.`),
         );
         const producedFile =
           produced.find((name) => name.endsWith(`.${extension}`)) ?? produced[0];
@@ -675,14 +901,27 @@ export async function runDownload(options: {
           throw new YtError("yt-dlp finished but produced no media file.");
         }
         const filePath = path.join(tempDir, producedFile);
+        if (format === "m4a_original" || format === "m4a" || format.startsWith("mp3")) {
+          emit({ type: "stage", stage: "converting" });
+          await embedCoverArt(filePath, info.thumbnail, tempDir);
+        }
         const { size } = await fs.stat(/*turbopackIgnore: true*/ filePath);
         const finalName = producedFile.endsWith(`.${extension}`)
           ? filename
-          : `${sanitizeFilename(info.title, videoId)}${path.extname(producedFile)}`;
+          : `${stem}${path.extname(producedFile)}`;
 
         if (musicDir) {
-          const destination = await uniqueDestination(musicDir, finalName);
+          const targetDir = subfolder ? path.join(musicDir, subfolder) : musicDir;
           const resolvedMusic = path.resolve(musicDir);
+          const resolvedTarget = path.resolve(targetDir);
+          if (
+            resolvedTarget !== resolvedMusic &&
+            !resolvedTarget.startsWith(resolvedMusic + path.sep)
+          ) {
+            throw new YtError("Refusing to write outside the Music folder.", 400);
+          }
+          await fs.mkdir(/*turbopackIgnore: true*/ resolvedTarget, { recursive: true });
+          const destination = await uniqueDestination(resolvedTarget, finalName);
           if (!destination.startsWith(resolvedMusic + path.sep)) {
             throw new YtError("Refusing to write outside the Music folder.", 400);
           }
@@ -721,4 +960,176 @@ export async function runDownload(options: {
       resolve();
     });
   });
+}
+
+export interface SearchItem {
+  id: string;
+  title: string;
+  channel: string;
+  artist: string;
+  duration: number | null;
+  thumbnail: string | null;
+  url: string;
+  itemCount: number | null;
+}
+
+const PLAYLIST_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+
+/** Validate a playlist URL and rebuild it canonically from the list id. */
+export function parsePlaylistUrl(raw: unknown): { id: string; canonicalUrl: string } | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 2048) return null;
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  const platform = platformForHost(url.hostname);
+  if (platform === "soundcloud") {
+    const pathName = url.pathname.replace(/\/+$/, "");
+    if (!/^\/[A-Za-z0-9._-]+\/sets\/[A-Za-z0-9._-]+$/.test(pathName)) return null;
+    return { id: pathName, canonicalUrl: `https://soundcloud.com${pathName}` };
+  }
+  if (platform !== "youtube") return null;
+  const id = url.searchParams.get("list");
+  if (!id || !PLAYLIST_ID_PATTERN.test(id)) return null;
+  return { id, canonicalUrl: `https://www.youtube.com/playlist?list=${id}` };
+}
+
+function flatEntryToItem(entry: Record<string, unknown>, kind: "tracks" | "playlists"): SearchItem | null {
+  const id = typeof entry.id === "string" ? entry.id : "";
+  const title = typeof entry.title === "string" ? entry.title.trim() : "";
+  if (!id || !title) return null;
+  const channel = String(entry.channel ?? entry.uploader ?? "");
+  const thumbs = Array.isArray(entry.thumbnails) ? entry.thumbnails : [];
+  let thumbnail: string | null = null;
+  for (let i = thumbs.length - 1; i >= 0; i -= 1) {
+    const t = thumbs[i] as { url?: unknown };
+    if (typeof t?.url === "string" && t.url.startsWith("https://")) {
+      thumbnail = t.url;
+      break;
+    }
+  }
+  if (!thumbnail && kind === "tracks" && VIDEO_ID_PATTERN.test(id)) {
+    thumbnail = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  }
+  const itemCount =
+    kind === "playlists"
+      ? (num(entry.playlist_count) ?? num(entry.n_entries) ?? num(entry.video_count))
+      : null;
+  return {
+    id,
+    title,
+    channel,
+    artist: cleanArtist(channel),
+    duration: typeof entry.duration === "number" ? entry.duration : null,
+    thumbnail,
+    url: (() => {
+      const raw =
+        typeof entry.webpage_url === "string"
+          ? entry.webpage_url
+          : typeof entry.url === "string"
+            ? entry.url
+            : "";
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol === "https:" && ALL_PLATFORM_HOSTS.has(parsed.hostname.toLowerCase())) {
+          return raw;
+        }
+      } catch {
+        // fall through to YouTube construction
+      }
+      return kind === "playlists"
+        ? `https://www.youtube.com/playlist?list=${id}`
+        : `https://www.youtube.com/watch?v=${id}`;
+    })(),
+    itemCount: itemCount ? Math.round(itemCount) : null,
+  };
+}
+
+/**
+ * Run yt-dlp --flat-playlist and parse one JSON object per line.
+ * The user-controlled target always sits after "--" as a single argv
+ * entry, so it can never be interpreted as a flag.
+ */
+function runFlatPlaylist(target: string, kind: "tracks" | "playlists", cap: number): Promise<SearchItem[]> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      "yt-dlp",
+      ["--flat-playlist", "--dump-json", "--no-warnings", ...cookieArgs(), "--", target],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new YtError("Search timed out.", 504));
+    }, 90_000);
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+      if (stdout.length > 16_000_000) child.kill("SIGKILL");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      reject(
+        new YtError(
+          err.code === "ENOENT"
+            ? "yt-dlp is not installed or not in PATH. Install it, then restart VibeGrab."
+            : `Could not start yt-dlp: ${err.message}`,
+          503,
+        ),
+      );
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      const items: SearchItem[] = [];
+      const seen = new Set<string>();
+      for (const line of stdout.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const entry = JSON.parse(line) as Record<string, unknown>;
+          // Playlist containers sometimes appear as a wrapper entry.
+          const entries = Array.isArray(entry.entries) ? entry.entries : [entry];
+          for (const raw of entries) {
+            const item = flatEntryToItem(raw as Record<string, unknown>, kind);
+            if (item && !seen.has(item.id)) {
+              seen.add(item.id);
+              items.push(item);
+            }
+          }
+        } catch {
+          // Skip malformed lines; partial results still useful.
+        }
+        if (items.length >= cap) break;
+      }
+      if (items.length === 0 && code !== 0) {
+        reject(friendlyYtDlpError(stderr));
+        return;
+      }
+      resolve(items.slice(0, cap));
+    });
+  });
+}
+
+export function searchYouTube(
+  query: string,
+  type: "tracks" | "playlists",
+  platform: "youtube" | "soundcloud" = "youtube",
+): Promise<SearchItem[]> {
+  if (platform === "soundcloud") {
+    return runFlatPlaylist(`scsearch20:${query}`, "tracks", 20);
+  }
+  if (type === "tracks") {
+    return runFlatPlaylist(`ytsearch20:${query}`, "tracks", 20);
+  }
+  const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgIQAw%3D%3D`;
+  return runFlatPlaylist(url, "playlists", 20);
+}
+
+export function fetchPlaylistItems(canonicalPlaylistUrl: string): Promise<SearchItem[]> {
+  return runFlatPlaylist(canonicalPlaylistUrl, "tracks", 500);
 }

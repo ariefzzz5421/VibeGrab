@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { binaryStatus, hasLocalMusicDir } from "@/lib/server/yt";
+import { binaryStatus, cookiesConfigured, hasLocalMusicDir } from "@/lib/server/yt";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,5 +14,6 @@ export async function GET() {
     ytDlp: binaries.ytDlp,
     ffmpeg: binaries.ffmpeg,
     hasLocalMusicDir: musicDir,
+    cookies: cookiesConfigured(),
   });
 }

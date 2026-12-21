@@ -19,7 +19,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         error:
-          "Paste a valid https YouTube URL (youtube.com, music.youtube.com, or youtu.be).",
+          "Paste a valid https URL from YouTube, SoundCloud, TikTok, or Instagram.",
       },
       { status: 400 },
     );

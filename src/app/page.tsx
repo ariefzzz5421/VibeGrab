@@ -1,15 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useAnimationControls } from "motion/react";
 import {
+  Archive,
   Check,
   ClipboardPaste,
   Download,
   FolderDown,
   History,
+  Link2,
+  ListMusic,
   Loader2,
   Music2,
+  RotateCcw,
   Video,
   Search,
   Trash2,
@@ -41,12 +45,23 @@ interface EngineStatus {
   ytDlp: boolean;
   ffmpeg: boolean;
   hasLocalMusicDir: boolean;
+  cookies?: boolean;
 }
+
+type Platform = "auto" | "youtube" | "soundcloud" | "tiktok" | "instagram";
+const PLATFORMS: { value: Platform; label: string }[] = [
+  { value: "auto", label: "Auto" },
+  { value: "youtube", label: "YouTube" },
+  { value: "soundcloud", label: "SoundCloud" },
+  { value: "tiktok", label: "TikTok" },
+  { value: "instagram", label: "Instagram" },
+];
 
 interface VideoInfo {
   id: string;
   title: string;
   uploader: string;
+  artist: string;
   duration: number | null;
   thumbnail: string | null;
   estimates: Record<PresetFormat, number | null>;
@@ -79,13 +94,45 @@ interface PresetRow {
   value: PresetFormat;
   badge: string;
   quality: string;
+  note?: string;
 }
 
 const AUDIO_ROWS: PresetRow[] = [
-  { value: "m4a_original", badge: "M4A", quality: "Original" },
-  { value: "mp3_128", badge: "MP3", quality: "128 kbps" },
+  { value: "mp3_320", badge: "MP3", quality: "320 kbps", note: "Best Compatibility" },
   { value: "mp3_256", badge: "MP3", quality: "256 kbps" },
-  { value: "mp3_320", badge: "MP3", quality: "320 kbps" },
+  { value: "mp3_128", badge: "MP3", quality: "128 kbps" },
+  { value: "m4a_original", badge: "M4A", quality: "Original", note: "Original · Smallest Size" },
+];
+
+type InputTab = "search" | "paste";
+type SearchType = "tracks" | "playlists";
+type DurationFilter = "all" | "short" | "long";
+
+interface SearchItem {
+  id: string;
+  title: string;
+  channel: string;
+  artist: string;
+  duration: number | null;
+  thumbnail: string | null;
+  url: string;
+  itemCount: number | null;
+}
+
+interface BatchState {
+  status: "queued" | "downloading" | "converting" | "done" | "failed";
+  percent: number;
+  filename?: string;
+  downloadUrl?: string | null;
+  saved?: boolean;
+  error?: string;
+}
+
+const BATCH_FORMATS: { value: PresetFormat; label: string }[] = [
+  { value: "mp3_320", label: "MP3 320 · Best Compatibility" },
+  { value: "mp3_256", label: "MP3 256 kbps" },
+  { value: "mp3_128", label: "MP3 128 kbps" },
+  { value: "m4a_original", label: "M4A · Original · Smallest Size" },
 ];
 
 const VIDEO_ROWS: PresetRow[] = [
@@ -227,6 +274,28 @@ export default function Home() {
   const inputControls = useAnimationControls();
   const abortRef = useRef<AbortController | null>(null);
 
+  // Search / playlist / batch state
+  const [tab, setTab] = useState<InputTab>("search");
+  const [command, setCommand] = useState("");
+  const [platform, setPlatform] = useState<Platform>("auto");
+  const [query, setQuery] = useState("");
+  const [searchType, setSearchType] = useState<SearchType>("tracks");
+  const [searching, setSearching] = useState(false);
+  const [searchItems, setSearchItems] = useState<SearchItem[] | null>(null);
+  const [searchTitle, setSearchTitle] = useState("");
+  const [searchIsPlaylist, setSearchIsPlaylist] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [filterText, setFilterText] = useState("");
+  const [durationFilter, setDurationFilter] = useState<DurationFilter>("all");
+  const [officialOnly, setOfficialOnly] = useState(false);
+  const [batchFormat, setBatchFormat] = useState<PresetFormat>("mp3_320");
+  const [subfolder, setSubfolder] = useState("");
+  const [batchSaveMusic, setBatchSaveMusic] = useState(true);
+  const [queue, setQueue] = useState<Record<string, BatchState>>({});
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [zipDone, setZipDone] = useState(false);
+  const batchAbortRef = useRef<Set<AbortController>>(new Set());
+
   useEffect(() => {
     setHistory(loadHistory());
     fetch("/api/status")
@@ -279,8 +348,9 @@ export default function Home() {
     }
   }
 
-  async function handleFetchInfo() {
-    if (!url.trim()) {
+  async function handleFetchInfo(urlOverride?: string) {
+    const targetUrl = (urlOverride ?? url).trim();
+    if (!targetUrl) {
       fail("Paste a YouTube URL first.");
       return;
     }
@@ -290,12 +360,12 @@ export default function Home() {
       const res = await fetch("/api/info", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: url.trim() }),
+        body: JSON.stringify({ url: targetUrl }),
       });
       const data = (await res.json()) as VideoInfo & { error?: string };
       if (!res.ok) throw new Error(data.error ?? "Could not fetch video info.");
       setInfo(data);
-      setInfoForUrl(url.trim());
+      setInfoForUrl(targetUrl);
       setPhase({ kind: "idle" });
     } catch (err) {
       fail(err instanceof Error ? err.message : "Could not fetch video info.");
@@ -411,6 +481,314 @@ export default function Home() {
     }
   }
 
+
+  const commandIsUrl = /^https?:\/\/\S+$/i.test(command.trim());
+
+  async function handleCommand() {
+    const value = command.trim();
+    if (!value) {
+      fail("Type a keyword or paste a link first.");
+      return;
+    }
+    if (/^https?:\/\/\S+$/i.test(value)) {
+      setUrl(value);
+      setTab("paste");
+      await handleFetchInfo(value);
+      return;
+    }
+    if (platform === "tiktok" || platform === "instagram") {
+      setNotice(
+        `${platform === "tiktok" ? "TikTok" : "Instagram"} keyword search is not available — paste a video/reel URL instead.`,
+      );
+      return;
+    }
+    setQuery(value);
+    setTab("search");
+    await handleSearch(value);
+  }
+
+  async function handleCommandPaste() {
+    setNotice(null);
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text.trim()) setCommand(text.trim());
+      else setNotice("Clipboard is empty — copy a link first.");
+    } catch {
+      setNotice("Clipboard access was blocked. Paste manually (Ctrl+V).");
+    }
+  }
+
+  const playlistIdInUrl = useMemo(() => {
+    try {
+      const parsed = new URL(url.trim());
+      const list = parsed.searchParams.get("list");
+      return list && /^[A-Za-z0-9_-]{8,64}$/.test(list) ? list : null;
+    } catch {
+      return null;
+    }
+  }, [url]);
+
+  const filteredItems = useMemo(() => {
+    if (!searchItems) return [];
+    const needle = filterText.trim().toLowerCase();
+    return searchItems.filter((item) => {
+      if (
+        needle &&
+        !`${item.title} ${item.channel}`.toLowerCase().includes(needle)
+      ) {
+        return false;
+      }
+      if (durationFilter === "short" && (item.duration === null || item.duration >= 360)) {
+        return false;
+      }
+      if (durationFilter === "long" && (item.duration === null || item.duration <= 600)) {
+        return false;
+      }
+      if (
+        officialOnly &&
+        !/-\s*topic$/i.test(item.channel) &&
+        !/official/i.test(item.channel)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [searchItems, filterText, durationFilter, officialOnly]);
+
+  const selectedItems = useMemo(
+    () => (searchItems ?? []).filter((item) => selected.includes(item.id)),
+    [searchItems, selected],
+  );
+  const doneTokens = Object.values(queue).flatMap((state) => {
+    if (state.status !== "done" || !state.downloadUrl) return [];
+    const token = state.downloadUrl.split("/").pop();
+    return token ? [token] : [];
+  });
+
+  function resetSearchResults(items: SearchItem[], title: string, isPlaylist: boolean) {
+    setSearchItems(items);
+    setSearchTitle(title);
+    setSearchIsPlaylist(isPlaylist);
+    setSelected([]);
+    setQueue({});
+    setZipDone(false);
+    setFilterText("");
+  }
+
+  async function handleSearch(queryOverride?: string) {
+    const targetQuery = (queryOverride ?? query).trim();
+    if (!targetQuery) {
+      fail("Type a keyword first.");
+      return;
+    }
+    setNotice(null);
+    setSearching(true);
+    setPhase({ kind: "idle" });
+    try {
+      const res = await fetch("/api/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: targetQuery, type: searchType, platform: platform === "soundcloud" ? "soundcloud" : "youtube" }),
+      });
+      const data = (await res.json()) as { items?: SearchItem[]; error?: string };
+      if (!res.ok) throw new Error(data.error ?? "Search failed.");
+      resetSearchResults(
+        data.items ?? [],
+        searchType === "playlists" ? `Playlists · ${targetQuery}` : targetQuery,
+        false,
+      );
+      if (!subfolder) setSubfolder(targetQuery);
+    } catch (err) {
+      fail(err instanceof Error ? err.message : "Search failed.");
+    } finally {
+      setSearching(false);
+    }
+  }
+
+  async function loadPlaylist(playlistUrl: string, title: string) {
+    setNotice(null);
+    setSearching(true);
+    setTab("search");
+    try {
+      const res = await fetch("/api/playlist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: playlistUrl }),
+      });
+      const data = (await res.json()) as { items?: SearchItem[]; error?: string };
+      if (!res.ok) throw new Error(data.error ?? "Could not load playlist.");
+      resetSearchResults(data.items ?? [], title, true);
+      if (!subfolder) setSubfolder(title);
+    } catch (err) {
+      fail(err instanceof Error ? err.message : "Could not load playlist.");
+    } finally {
+      setSearching(false);
+    }
+  }
+
+  async function downloadBatchItem(item: SearchItem): Promise<void> {
+    const controller = new AbortController();
+    batchAbortRef.current.add(controller);
+    const saveMusic =
+      batchSaveMusic && status?.hasLocalMusicDir === true;
+    setQueue((prev) => ({
+      ...prev,
+      [item.id]: { status: "downloading", percent: 0 },
+    }));
+    try {
+      const res = await fetch("/api/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: item.url,
+          format: batchFormat,
+          saveToMusic: saveMusic,
+          subfolder: saveMusic ? subfolder.trim() || null : null,
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error ?? "Download failed to start.");
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let finished = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const event = JSON.parse(line) as
+            | { type: "stage"; stage: "fetching"; percent: number }
+            | { type: "stage"; stage: "converting" }
+            | {
+                type: "done";
+                filename: string;
+                sizeBytes: number;
+                saved: boolean;
+                downloadUrl: string | null;
+              }
+            | { type: "error"; message: string };
+          if (event.type === "stage" && event.stage === "fetching") {
+            setQueue((prev) => ({
+              ...prev,
+              [item.id]: { status: "downloading", percent: event.percent },
+            }));
+          } else if (event.type === "stage") {
+            setQueue((prev) => ({
+              ...prev,
+              [item.id]: { status: "converting", percent: 100 },
+            }));
+          } else if (event.type === "error") {
+            throw new Error(event.message);
+          } else if (event.type === "done") {
+            finished = true;
+            setQueue((prev) => ({
+              ...prev,
+              [item.id]: {
+                status: "done",
+                percent: 100,
+                filename: event.filename,
+                downloadUrl: event.downloadUrl,
+                saved: event.saved,
+              },
+            }));
+            setHistory((prev) =>
+              [
+                {
+                  id: `${Date.now()}-${item.id}`,
+                  title: item.title,
+                  type: "audio" as Mode,
+                  format: batchFormat,
+                  resolution: FORMAT_META[batchFormat].resolution,
+                  sizeBytes: event.sizeBytes,
+                  destination: event.saved ? ("music" as const) : ("browser" as const),
+                  at: Date.now(),
+                } satisfies HistoryItem,
+                ...prev,
+              ].slice(0, 50),
+            );
+          }
+        }
+      }
+      if (!finished) throw new Error("Download stream ended unexpectedly.");
+    } catch (err) {
+      setQueue((prev) => ({
+        ...prev,
+        [item.id]: {
+          status: "failed",
+          percent: 0,
+          error:
+            err instanceof DOMException && err.name === "AbortError"
+              ? "Cancelled"
+              : err instanceof Error
+                ? err.message
+                : "Download failed.",
+        },
+      }));
+    } finally {
+      batchAbortRef.current.delete(controller);
+    }
+  }
+
+  async function runBatch(items: SearchItem[]) {
+    if (items.length === 0 || batchRunning) return;
+    setNotice(null);
+    setZipDone(false);
+    setBatchRunning(true);
+    setQueue((prev) => {
+      const next = { ...prev };
+      for (const item of items) next[item.id] = { status: "queued", percent: 0 };
+      return next;
+    });
+    const pending = [...items];
+    // Controlled queue: at most 2 downloads in parallel.
+    const workers = Array.from({ length: Math.min(2, pending.length) }, async () => {
+      for (;;) {
+        const item = pending.shift();
+        if (!item) return;
+        await downloadBatchItem(item);
+      }
+    });
+    await Promise.all(workers);
+    setBatchRunning(false);
+  }
+
+  async function handleDownloadZip() {
+    if (doneTokens.length === 0) return;
+    try {
+      const res = await fetch("/api/zip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tokens: doneTokens,
+          filename: searchTitle || "VibeGrab",
+        }),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error ?? "Could not build ZIP.");
+      }
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = `${searchTitle || "VibeGrab"}.zip`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(objectUrl);
+      setZipDone(true);
+    } catch (err) {
+      fail(err instanceof Error ? err.message : "Could not build ZIP.");
+    }
+  }
+
   const stageLabel =
     phase.kind === "downloading"
       ? phase.stage === "fetching"
@@ -435,11 +813,12 @@ export default function Home() {
         <span className="ml-auto flex shrink-0 flex-wrap gap-1.5">
           <StatusPill label="yt-dlp" ready={status?.ytDlp ?? null} />
           <StatusPill label="ffmpeg" ready={status?.ffmpeg ?? null} />
+          {status?.cookies && <StatusPill label="cookies" ready />}
         </span>
       </header>
 
       <p className="mt-6 text-sm leading-relaxed text-zinc-400">
-        Paste a YouTube link, grab the audio or video. Everything runs on this machine
+        Search a keyword or paste a YouTube link, grab the audio or video. Everything runs on this machine
         with <span className="font-mono text-zinc-300">yt-dlp</span> +{" "}
         <span className="font-mono text-zinc-300">ffmpeg</span> — nothing is
         uploaded anywhere.
@@ -469,40 +848,41 @@ export default function Home() {
         </div>
       )}
 
-      {/* URL input */}
+
+      {/* Unified command bar: keyword search OR paste a link */}
       <motion.div animate={inputControls} className="mt-6 min-w-0">
         <label
-          htmlFor="vibegrab-url"
+          htmlFor="vibegrab-command"
           className="font-mono text-[11px] font-medium tracking-widest text-zinc-500"
         >
-          YOUTUBE URL
+          SEARCH OR PASTE LINK
         </label>
         <div className="mt-2 flex min-w-0 items-center gap-2 rounded-xl border border-line bg-surface p-1.5 focus-within:border-emerald-500/60">
           <input
-            id="vibegrab-url"
-            type="url"
-            inputMode="url"
+            id="vibegrab-command"
+            type="text"
             autoComplete="off"
             spellCheck={false}
-            placeholder="https://www.youtube.com/watch?v=…"
-            value={url}
-            disabled={busy}
+            placeholder="Keyword, or YouTube / SoundCloud / TikTok / Instagram URL…"
+            value={command}
+            disabled={busy || searching || batchRunning}
             onChange={(event) => {
-              setUrl(event.target.value);
+              setCommand(event.target.value);
               if (phase.kind === "error" || phase.kind === "done") {
                 setPhase({ kind: "idle" });
               }
             }}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !busy) void handleFetchInfo();
+              if (event.key === "Enter" && !busy && !searching) void handleCommand();
             }}
             className="min-w-0 flex-1 bg-transparent px-2.5 py-2 text-base text-zinc-100 outline-none placeholder:text-zinc-600 disabled:opacity-50 sm:text-sm"
           />
-          {url && !busy && (
+          {command && !busy && !searching && (
             <button
               type="button"
-              aria-label="Clear URL"
+              aria-label="Clear"
               onClick={() => {
+                setCommand("");
                 setUrl("");
                 setInfo(null);
                 setPhase({ kind: "idle" });
@@ -514,36 +894,411 @@ export default function Home() {
           )}
           <button
             type="button"
-            onClick={() => void handlePaste()}
-            disabled={busy}
+            onClick={() => void handleCommandPaste()}
+            disabled={busy || searching}
             className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-zinc-800 px-3 text-sm font-medium text-zinc-200 transition-colors hover:bg-zinc-700 disabled:opacity-50"
           >
             <ClipboardPaste className="h-4 w-4 shrink-0" />
-            Paste
+            <span className="hidden sm:inline">Paste</span>
           </button>
+          <button
+            type="button"
+            onClick={() => void handleCommand()}
+            disabled={busy || searching || engineMissing || !command.trim()}
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-emerald-400 px-3 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-300 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+          >
+            {searching || phase.kind === "fetching-info" ? (
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+            ) : commandIsUrl ? (
+              <Link2 className="h-4 w-4 shrink-0" />
+            ) : (
+              <Search className="h-4 w-4 shrink-0" />
+            )}
+            {commandIsUrl ? "Fetch" : "Search"}
+          </button>
+        </div>
+        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5" aria-label="Platform">
+          {PLATFORMS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              aria-pressed={platform === option.value}
+              onClick={() => setPlatform(option.value)}
+              className={cn(
+                "h-8 shrink-0 rounded-full border px-3 text-xs font-medium transition-colors",
+                platform === option.value
+                  ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
+                  : "border-line text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100",
+              )}
+            >
+              {option.label}
+            </button>
+          ))}
+          <span className="min-w-0 text-[11px] text-zinc-600">
+            {platform === "soundcloud"
+              ? "Keyword search runs on SoundCloud"
+              : platform === "tiktok" || platform === "instagram"
+                ? "Paste a URL — keyword search is YouTube/SoundCloud"
+                : "Links auto-detect the platform"}
+          </span>
         </div>
       </motion.div>
 
-      {/* Fetch */}
-      <button
-        type="button"
-        onClick={() => void handleFetchInfo()}
-        disabled={busy || engineMissing || !url.trim()}
-        className="mt-4 inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
-      >
-        {phase.kind === "fetching-info" ? (
-          <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-        ) : (
-          <Search className="h-4 w-4 shrink-0" />
-        )}
-        {phase.kind === "fetching-info"
-          ? "Fetching…"
-          : engineMissing
-            ? "Install yt-dlp + ffmpeg first"
-            : !url.trim()
-              ? "Paste a URL to fetch info"
-              : "Fetch Info"}
-      </button>
+      {tab === "search" && (
+        <section className="mt-4 min-w-0">
+          <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+            <div className="flex shrink-0 gap-1 rounded-xl border border-line bg-surface p-1" aria-label="Search type">
+              {(
+                [
+                  { value: "tracks", label: "Tracks" },
+                  { value: "playlists", label: "Playlists" },
+                ] as const
+              ).map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  aria-pressed={searchType === option.value}
+                  onClick={() => setSearchType(option.value)}
+                  className={cn(
+                    "h-9 rounded-lg px-3 text-sm font-medium transition-colors",
+                    searchType === option.value
+                      ? "bg-zinc-100 text-zinc-950"
+                      : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100",
+                  )}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {searchItems !== null && (
+            <div className="mt-4 min-w-0 rounded-2xl border border-line bg-surface p-4 sm:p-5">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <ListMusic className="h-4 w-4 shrink-0 text-emerald-300" />
+                <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-zinc-100">
+                  {searchTitle}
+                </h2>
+                <span className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-500">
+                  {filteredItems.length} / {searchItems.length}
+                </span>
+              </div>
+
+              {!searchIsPlaylist && searchType === "playlists" && !batchRunning && selected.length === 0 && queue && Object.keys(queue).length === 0 ? (
+                <p className="mt-2 text-xs text-zinc-500">
+                  Tap a playlist to load its tracks.
+                </p>
+              ) : null}
+
+              {/* Filters */}
+              <div className="mt-3 flex min-w-0 flex-wrap items-center gap-2">
+                <input
+                  type="search"
+                  placeholder="Filter title…"
+                  value={filterText}
+                  onChange={(event) => setFilterText(event.target.value)}
+                  className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-zinc-900/60 px-3 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-emerald-500/60"
+                  aria-label="Filter results"
+                />
+                <select
+                  value={durationFilter}
+                  onChange={(event) => setDurationFilter(event.target.value as DurationFilter)}
+                  className="h-9 shrink-0 rounded-lg border border-line bg-zinc-900 px-2 text-sm text-zinc-200 outline-none"
+                  aria-label="Duration filter"
+                >
+                  <option value="all">All durations</option>
+                  <option value="short">&lt; 6 menit</option>
+                  <option value="long">Full / Mix &gt; 10 menit</option>
+                </select>
+                <button
+                  type="button"
+                  aria-pressed={officialOnly}
+                  onClick={() => setOfficialOnly((value) => !value)}
+                  className={cn(
+                    "h-9 shrink-0 rounded-lg border px-3 text-xs font-medium transition-colors",
+                    officialOnly
+                      ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
+                      : "border-line text-zinc-400 hover:bg-zinc-800",
+                  )}
+                >
+                  Official / Topic Only
+                </button>
+              </div>
+
+              {/* Selection + batch controls */}
+              <div className="mt-3 flex min-w-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={batchRunning}
+                  onClick={() =>
+                    setSelected((prev) => [
+                      ...new Set([...prev, ...filteredItems.map((item) => item.id)]),
+                    ])
+                  }
+                  className="h-9 shrink-0 rounded-lg bg-zinc-800 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-700 disabled:opacity-50"
+                >
+                  Select All
+                </button>
+                <button
+                  type="button"
+                  disabled={batchRunning}
+                  onClick={() => setSelected([])}
+                  className="h-9 shrink-0 rounded-lg bg-zinc-800 px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-700 disabled:opacity-50"
+                >
+                  Clear
+                </button>
+                <span className="shrink-0 font-mono text-[12px] tabular-nums text-zinc-400">
+                  {selected.length} lagu dipilih
+                </span>
+                <select
+                  value={batchFormat}
+                  disabled={batchRunning}
+                  onChange={(event) => setBatchFormat(event.target.value as PresetFormat)}
+                  className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-zinc-900 px-2 text-sm text-zinc-200 outline-none disabled:opacity-50 sm:flex-none"
+                  aria-label="Batch format"
+                >
+                  {BATCH_FORMATS.map((format) => (
+                    <option key={format.value} value={format.value}>
+                      {format.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {status?.hasLocalMusicDir === true && (
+                <div className="mt-3 flex min-w-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={batchSaveMusic}
+                    disabled={batchRunning}
+                    onClick={() => setBatchSaveMusic((value) => !value)}
+                    className={cn(
+                      "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors disabled:opacity-50",
+                      batchSaveMusic
+                        ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
+                        : "border-line text-zinc-400 hover:bg-zinc-800",
+                    )}
+                  >
+                    <FolderDown className="h-4 w-4 shrink-0" />
+                    Save to Music folder
+                  </button>
+                  {batchSaveMusic && (
+                    <input
+                      type="text"
+                      placeholder="Subfolder (opsional)"
+                      value={subfolder}
+                      disabled={batchRunning}
+                      onChange={(event) => setSubfolder(event.target.value)}
+                      className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-zinc-900/60 px-3 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-emerald-500/60 disabled:opacity-50"
+                      aria-label="Music subfolder"
+                    />
+                  )}
+                </div>
+              )}
+
+              <div className="mt-3 flex min-w-0 flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={batchRunning || selectedItems.length === 0 || engineMissing}
+                  onClick={() => void runBatch(selectedItems)}
+                  className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-400 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-300 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+                >
+                  {batchRunning ? (
+                    <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                  ) : (
+                    <Download className="h-4 w-4 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {batchRunning
+                      ? "Downloading queue…"
+                      : `Download ${selectedItems.length} Selected`}
+                  </span>
+                </button>
+                {batchRunning && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      for (const controller of batchAbortRef.current) controller.abort();
+                    }}
+                    className="inline-flex h-11 shrink-0 items-center rounded-xl border border-line px-3 text-sm font-medium text-zinc-300 transition-colors hover:border-red-500/50 hover:text-red-300"
+                  >
+                    Cancel
+                  </button>
+                )}
+                {!batchRunning && doneTokens.length > 0 && !zipDone && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadZip()}
+                    className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-zinc-100 px-3 text-sm font-semibold text-zinc-950 transition-colors hover:bg-white"
+                  >
+                    <Archive className="h-4 w-4 shrink-0" />
+                    ZIP ({doneTokens.length})
+                  </button>
+                )}
+                {zipDone && (
+                  <span className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 text-sm font-medium text-emerald-300">
+                    <Check className="h-4 w-4 shrink-0" />
+                    ZIP downloaded
+                  </span>
+                )}
+              </div>
+
+              {filteredItems.length === 0 ? (
+                <p className="mt-4 rounded-xl border border-dashed border-line px-4 py-6 text-center text-sm text-zinc-600">
+                  No results match. Try another keyword or loosen the filters.
+                </p>
+              ) : (
+                <ul className="mt-4 min-w-0 divide-y divide-line overflow-hidden rounded-xl border border-line bg-zinc-900/40">
+                  {filteredItems.map((item) => {
+                    const state = queue[item.id];
+                    const isPlaylistRow =
+                      !searchIsPlaylist && searchType === "playlists" && Object.keys(queue).length === 0;
+                    return (
+                      <li key={item.id} className="min-w-0 px-3 py-2.5">
+                        <div className="flex min-w-0 items-center gap-3">
+                          {!isPlaylistRow && (
+                            <input
+                              type="checkbox"
+                              checked={selected.includes(item.id)}
+                              disabled={batchRunning}
+                              onChange={(event) =>
+                                setSelected((prev) =>
+                                  event.target.checked
+                                    ? [...prev, item.id]
+                                    : prev.filter((id) => id !== item.id),
+                                )
+                              }
+                              className="h-5 w-5 shrink-0 accent-emerald-400"
+                              aria-label={`Select ${item.title}`}
+                            />
+                          )}
+                          <span className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-zinc-800">
+                            {item.thumbnail ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img
+                                src={item.thumbnail}
+                                alt=""
+                                loading="lazy"
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              <span className="flex h-full w-full items-center justify-center">
+                                <Music2 className="h-4 w-4 shrink-0 text-zinc-600" />
+                              </span>
+                            )}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            {isPlaylistRow ? (
+                              <button
+                                type="button"
+                                onClick={() => void loadPlaylist(item.url, item.title)}
+                                className="block w-full min-w-0 truncate text-left text-sm font-medium text-zinc-100 hover:text-emerald-300"
+                              >
+                                {item.title}
+                              </button>
+                            ) : (
+                              <span className="block truncate text-sm font-medium text-zinc-100">
+                                {item.title}
+                              </span>
+                            )}
+                            <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 font-mono text-[11px] tabular-nums text-zinc-500">
+                              <span className="min-w-0 truncate">{item.artist || item.channel}</span>
+                              {item.duration !== null && <span>{formatDuration(item.duration)}</span>}
+                              {item.itemCount !== null && <span>{item.itemCount} lagu</span>}
+                            </span>
+                          </span>
+                          {state && (
+                            <span
+                              className={cn(
+                                "shrink-0 font-mono text-[11px] tabular-nums",
+                                state.status === "done" && "text-emerald-300",
+                                state.status === "failed" && "text-red-300",
+                                state.status !== "done" && state.status !== "failed" && "text-zinc-400",
+                              )}
+                            >
+                              {state.status === "queued" && "Queued"}
+                              {state.status === "downloading" && `${Math.round(state.percent)}%`}
+                              {state.status === "converting" && "Converting…"}
+                              {state.status === "done" && (state.saved ? "Saved ✓" : "Done ✓")}
+                              {state.status === "failed" && "Failed"}
+                            </span>
+                          )}
+                          {state?.status === "failed" && !batchRunning && (
+                            <button
+                              type="button"
+                              onClick={() => void runBatch([item])}
+                              className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg bg-zinc-800 px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-700"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                              Retry
+                            </button>
+                          )}
+                          {state?.status === "done" && state.downloadUrl && !zipDone && (
+                            <a
+                              href={state.downloadUrl}
+                              download={state.filename}
+                              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-zinc-800 text-zinc-200 transition-colors hover:bg-zinc-700"
+                              aria-label={`Download ${state.filename ?? item.title}`}
+                            >
+                              <Download className="h-4 w-4 shrink-0" />
+                            </a>
+                          )}
+                        </div>
+                        {(state?.status === "downloading" || state?.status === "converting") && (
+                          <div className="mt-2 min-w-0">
+                            <SegmentedProgress
+                              percent={state.status === "converting" ? 92 : state.percent * 0.85}
+                              active
+                            />
+                          </div>
+                        )}
+                        {state?.status === "failed" && state.error && (
+                          <p className="mt-1.5 truncate text-xs text-red-300">{state.error}</p>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {tab === "paste" && (
+        <>
+      {playlistIdInUrl && (
+        <div className="mt-3 flex min-w-0 flex-wrap items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5">
+          <ListMusic className="h-4 w-4 shrink-0 text-amber-300" />
+          <span className="min-w-0 flex-1 text-sm text-amber-200">
+            Playlist / Mix terdeteksi
+          </span>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleFetchInfo()}
+            className="h-9 shrink-0 rounded-lg bg-zinc-100 px-3 text-xs font-semibold text-zinc-950 transition-colors hover:bg-white disabled:opacity-50"
+          >
+            Ambil 1 Lagu Ini
+          </button>
+          <button
+            type="button"
+            disabled={searching}
+            onClick={() =>
+              void loadPlaylist(
+                `https://www.youtube.com/playlist?list=${playlistIdInUrl}`,
+                "Playlist",
+              )
+            }
+            className="h-9 shrink-0 rounded-lg bg-amber-400 px-3 text-xs font-semibold text-zinc-950 transition-colors hover:bg-amber-300 disabled:opacity-50"
+          >
+            Muat Daftar Lagu Playlist
+          </button>
+        </div>
+      )}
+        </>
+      )}
 
       {notice && (
         <p className="mt-3 text-sm text-amber-300" role="status">
@@ -570,31 +1325,36 @@ export default function Home() {
           >
             {/* Left: thumbnail + meta */}
             <div className="min-w-0 md:col-span-5">
-              <div className="aspect-video w-full overflow-hidden rounded-lg bg-zinc-900">
-                {info.thumbnail ? (
-                  // Plain img: thumbnail hosts vary and this is a local tool.
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={info.thumbnail}
-                    alt=""
-                    className="h-full w-full object-cover"
-                    loading="lazy"
-                  />
-                ) : (
-                  <div className="flex h-full w-full items-center justify-center">
-                    <Music2 className="h-10 w-10 shrink-0 text-zinc-700" />
-                  </div>
-                )}
+              <div className="flex min-w-0 items-start gap-3.5">
+                <div className="relative aspect-square w-32 shrink-0 overflow-hidden rounded-xl bg-white sm:w-40">
+                  {info.thumbnail ? (
+                    // Square cover art (YouTube Music) fills edge-to-edge;
+                    // 16:9 thumbs letterbox on white instead of grey bars.
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={info.thumbnail}
+                      alt=""
+                      className="h-full w-full object-contain"
+                      loading="lazy"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center bg-zinc-900">
+                      <Music2 className="h-10 w-10 shrink-0 text-zinc-700" />
+                    </div>
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <h2 className="min-w-0 text-base font-semibold leading-snug text-zinc-100">
+                    {info.title}
+                  </h2>
+                  <p className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 text-sm text-zinc-400">
+                    <span className="min-w-0 truncate">{info.artist}</span>
+                    <span className="shrink-0 rounded-full border border-line bg-zinc-900 px-2 py-0.5 font-mono text-[11px] tabular-nums text-zinc-300">
+                      {formatDuration(info.duration)}
+                    </span>
+                  </p>
+                </div>
               </div>
-              <h2 className="mt-3 min-w-0 text-base font-semibold leading-snug text-zinc-100">
-                {info.title}
-              </h2>
-              <p className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 text-sm text-zinc-400">
-                <span className="min-w-0 truncate">{info.uploader}</span>
-                <span className="shrink-0 rounded-full border border-line bg-zinc-900 px-2 py-0.5 font-mono text-[11px] tabular-nums text-zinc-300">
-                  {formatDuration(info.duration)}
-                </span>
-              </p>
 
               {status?.hasLocalMusicDir === true && (
                 <button
@@ -674,8 +1434,15 @@ export default function Home() {
                               <span className="shrink-0 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 font-mono text-[11px] font-semibold tracking-wide text-emerald-300">
                                 {row.badge}
                               </span>
-                              <span className="min-w-0 flex-1 truncate font-mono text-sm tabular-nums text-zinc-200">
-                                {row.quality}
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate font-mono text-sm tabular-nums text-zinc-200">
+                                  {row.quality}
+                                </span>
+                                {row.note && (
+                                  <span className="block truncate text-[11px] text-emerald-300/90">
+                                    {row.note}
+                                  </span>
+                                )}
                               </span>
                               <span className="shrink-0 font-mono text-[12px] tabular-nums text-zinc-500">
                                 {estimate ? `≈ ${formatBytes(estimate)}` : "—"}
