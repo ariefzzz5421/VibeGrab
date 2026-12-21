@@ -15,9 +15,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "VibeGrab — Local YouTube Audio Downloader",
+  title: "VibeGrab — Local YouTube, TikTok, Instagram & Facebook Downloader",
   description:
-    "Grab YouTube audio as MP3, M4A, or WAV with yt-dlp + ffmpeg running entirely on your own machine. No ads, no uploads, no accounts.",
+    "Grab audio or video from YouTube, TikTok, Instagram, or Facebook with yt-dlp + ffmpeg running entirely on your own machine. No ads, no uploads, no accounts.",
 };
 
 export const viewport: Viewport = {

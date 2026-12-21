@@ -5,7 +5,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
-  let body: { query?: unknown; type?: unknown; platform?: unknown };
+  let body: { query?: unknown; type?: unknown };
   try {
     body = (await request.json()) as typeof body;
   } catch {
@@ -25,7 +25,7 @@ export async function POST(request: Request) {
     );
   }
   try {
-    const items = await searchYouTube(query, body.type, body.platform === "soundcloud" ? "soundcloud" : "youtube");
+    const items = await searchYouTube(query, body.type);
     return NextResponse.json({ items });
   } catch (err) {
     const status = err instanceof YtError ? err.status : 502;

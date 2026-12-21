@@ -74,9 +74,9 @@ const VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{6,20}$/;
 /** Supported platforms (host allowlist). Everything else is rejected. */
 export const PLATFORM_HOSTS: Record<string, string[]> = {
   youtube: ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"],
-  soundcloud: ["soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"],
-  tiktok: ["tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com", "m.tiktok.com"],
+  tiktok: ["tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"],
   instagram: ["instagram.com", "www.instagram.com"],
+  facebook: ["facebook.com", "www.facebook.com", "m.facebook.com", "fb.watch"],
 };
 const ALL_PLATFORM_HOSTS = new Set(Object.values(PLATFORM_HOSTS).flat());
 
@@ -95,13 +95,16 @@ const COOKIE_BROWSERS = new Set([
 /**
  * Optional cookies for age/login-gated content, configured server-side only:
  *   YTDLP_COOKIES_FILE=/path/to/cookies.txt
- *   YTDLP_COOKIES_FROM_BROWSER=chrome|firefox|edge|brave|...
+ *   YTDLP_COOKIES_BROWSER=chrome|edge|firefox
+ *   (legacy alias: YTDLP_COOKIES_FROM_BROWSER)
  * Never accepted from the client, never returned to it.
  */
 export function cookieArgs(): string[] {
   const file = process.env.YTDLP_COOKIES_FILE?.trim();
   if (file) return ["--cookies", file];
-  const browser = process.env.YTDLP_COOKIES_FROM_BROWSER?.trim().toLowerCase();
+  const browser = (
+    process.env.YTDLP_COOKIES_BROWSER ?? process.env.YTDLP_COOKIES_FROM_BROWSER
+  )?.trim().toLowerCase();
   if (browser && COOKIE_BROWSERS.has(browser)) {
     return ["--cookies-from-browser", browser];
   }
@@ -129,7 +132,7 @@ export function parseYouTubeUrl(raw: unknown): ParsedYouTubeUrl | null {
   } catch {
     return null;
   }
-  if (url.protocol !== "https:") return null;
+  if (url.protocol !== "https:" || url.port || url.username || url.password) return null;
   const platform = platformForHost(url.hostname);
   if (!platform) return null;
 
@@ -143,12 +146,41 @@ export function parseYouTubeUrl(raw: unknown): ParsedYouTubeUrl | null {
       return null;
     }
     if (platform === "tiktok" && segments.length < 1) return null;
-    if (platform === "soundcloud" && segments.length < 2) return null;
+    if (platform === "facebook") {
+      const host = url.hostname.toLowerCase();
+      if (host === "fb.watch") {
+        if (segments.length !== 1) return null;
+        return { id: segments[0], platform, canonicalUrl: `https://fb.watch/${segments[0]}` };
+      }
+      if (pathName === "/watch") {
+        const videoId = url.searchParams.get("v");
+        if (!videoId || !/^[0-9]{5,30}$/.test(videoId)) return null;
+        return {
+          id: videoId,
+          platform,
+          canonicalUrl: `https://www.facebook.com/watch/?v=${videoId}`,
+        };
+      }
+      if (!["reel", "videos", "share", "story.php", "permalink.php"].includes(segments[0] ?? "")) {
+        return null;
+      }
+      if ((segments[0] === "story.php" || segments[0] === "permalink.php")) {
+        const storyId = url.searchParams.get("story_fbid");
+        const ownerId = url.searchParams.get("id");
+        if (!storyId || !/^[0-9]{5,30}$/.test(storyId)) return null;
+        const owner = ownerId && /^[0-9]{5,30}$/.test(ownerId) ? `&id=${ownerId}` : "";
+        return {
+          id: storyId,
+          platform,
+          canonicalUrl: `https://www.facebook.com/${segments[0]}?story_fbid=${storyId}${owner}`,
+        };
+      }
+    }
     const host =
-      platform === "soundcloud"
-        ? "soundcloud.com"
-        : platform === "tiktok"
-          ? url.hostname.toLowerCase()
+      platform === "tiktok"
+        ? url.hostname.toLowerCase()
+        : platform === "facebook"
+          ? "www.facebook.com"
           : "www.instagram.com";
     return {
       id: segments.join("-").slice(0, 80),
@@ -330,6 +362,20 @@ function friendlyYtDlpError(stderr: string): YtError {
     text.includes("does not exist")
   ) {
     return new YtError("This video is unavailable or has been removed.", 422);
+  }
+  if (
+    !cookiesConfigured() &&
+    (text.includes("login required") ||
+      text.includes("log in") ||
+      text.includes("login-wall") ||
+      text.includes("rate-limit") ||
+      text.includes("rate limit") ||
+      text.includes("requested content is not available"))
+  ) {
+    return new YtError(
+      "Konten IG/FB ini butuh sesi login — setel YTDLP_COOKIES_BROWSER=edge/chrome di .env.local jika diperlukan.",
+      422,
+    );
   }
   if (text.includes("sign in to confirm your age") || text.includes("age")) {
     return new YtError(
@@ -984,13 +1030,8 @@ export function parsePlaylistUrl(raw: unknown): { id: string; canonicalUrl: stri
   } catch {
     return null;
   }
-  if (url.protocol !== "https:") return null;
+  if (url.protocol !== "https:" || url.port || url.username || url.password) return null;
   const platform = platformForHost(url.hostname);
-  if (platform === "soundcloud") {
-    const pathName = url.pathname.replace(/\/+$/, "");
-    if (!/^\/[A-Za-z0-9._-]+\/sets\/[A-Za-z0-9._-]+$/.test(pathName)) return null;
-    return { id: pathName, canonicalUrl: `https://soundcloud.com${pathName}` };
-  }
   if (platform !== "youtube") return null;
   const id = url.searchParams.get("list");
   if (!id || !PLAYLIST_ID_PATTERN.test(id)) return null;
@@ -1118,11 +1159,7 @@ function runFlatPlaylist(target: string, kind: "tracks" | "playlists", cap: numb
 export function searchYouTube(
   query: string,
   type: "tracks" | "playlists",
-  platform: "youtube" | "soundcloud" = "youtube",
 ): Promise<SearchItem[]> {
-  if (platform === "soundcloud") {
-    return runFlatPlaylist(`scsearch20:${query}`, "tracks", 20);
-  }
   if (type === "tracks") {
     return runFlatPlaylist(`ytsearch20:${query}`, "tracks", 20);
   }

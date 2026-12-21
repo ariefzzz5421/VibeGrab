@@ -48,14 +48,22 @@ interface EngineStatus {
   cookies?: boolean;
 }
 
-type Platform = "auto" | "youtube" | "soundcloud" | "tiktok" | "instagram";
-const PLATFORMS: { value: Platform; label: string }[] = [
-  { value: "auto", label: "Auto" },
-  { value: "youtube", label: "YouTube" },
-  { value: "soundcloud", label: "SoundCloud" },
-  { value: "tiktok", label: "TikTok" },
-  { value: "instagram", label: "Instagram" },
+type Platform = "youtube" | "tiktok" | "instagram" | "facebook";
+const PLATFORMS: { value: Platform; label: string; hosts: string[] }[] = [
+  { value: "youtube", label: "YouTube", hosts: ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"] },
+  { value: "tiktok", label: "TikTok", hosts: ["tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"] },
+  { value: "instagram", label: "Instagram", hosts: ["instagram.com", "www.instagram.com"] },
+  { value: "facebook", label: "Facebook", hosts: ["facebook.com", "www.facebook.com", "m.facebook.com", "fb.watch"] },
 ];
+
+function detectedPlatform(value: string): Platform | null {
+  try {
+    const host = new URL(value.trim()).hostname.toLowerCase();
+    return PLATFORMS.find((option) => option.hosts.includes(host))?.value ?? null;
+  } catch {
+    return null;
+  }
+}
 
 interface VideoInfo {
   id: string;
@@ -277,7 +285,7 @@ export default function Home() {
   // Search / playlist / batch state
   const [tab, setTab] = useState<InputTab>("search");
   const [command, setCommand] = useState("");
-  const [platform, setPlatform] = useState<Platform>("auto");
+  const [platform, setPlatform] = useState<Platform | null>(null);
   const [query, setQuery] = useState("");
   const [searchType, setSearchType] = useState<SearchType>("tracks");
   const [searching, setSearching] = useState(false);
@@ -341,7 +349,7 @@ export default function Home() {
         setUrl(text.trim());
         setPhase({ kind: "idle" });
       } else {
-        setNotice("Clipboard is empty — copy a YouTube link first.");
+        setNotice("Clipboard is empty — copy a YouTube, TikTok, Instagram, or Facebook link first.");
       }
     } catch {
       setNotice("Clipboard access was blocked. Paste the link manually (Ctrl+V).");
@@ -351,7 +359,7 @@ export default function Home() {
   async function handleFetchInfo(urlOverride?: string) {
     const targetUrl = (urlOverride ?? url).trim();
     if (!targetUrl) {
-      fail("Paste a YouTube URL first.");
+      fail("Paste a YouTube, TikTok, Instagram, or Facebook URL first.");
       return;
     }
     setNotice(null);
@@ -496,9 +504,10 @@ export default function Home() {
       await handleFetchInfo(value);
       return;
     }
-    if (platform === "tiktok" || platform === "instagram") {
+    if (platform && platform !== "youtube") {
+      const label = PLATFORMS.find((option) => option.value === platform)?.label ?? platform;
       setNotice(
-        `${platform === "tiktok" ? "TikTok" : "Instagram"} keyword search is not available — paste a video/reel URL instead.`,
+        `${label} keyword search is not available — paste a video/reel URL instead. Keyword search runs on YouTube.`,
       );
       return;
     }
@@ -588,7 +597,7 @@ export default function Home() {
       const res = await fetch("/api/search", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: targetQuery, type: searchType, platform: platform === "soundcloud" ? "soundcloud" : "youtube" }),
+        body: JSON.stringify({ query: targetQuery, type: searchType }),
       });
       const data = (await res.json()) as { items?: SearchItem[]; error?: string };
       if (!res.ok) throw new Error(data.error ?? "Search failed.");
@@ -818,7 +827,7 @@ export default function Home() {
       </header>
 
       <p className="mt-6 text-sm leading-relaxed text-zinc-400">
-        Search a keyword or paste a YouTube link, grab the audio or video. Everything runs on this machine
+        Search a keyword on YouTube or paste a YouTube, TikTok, Instagram, or Facebook link, grab the audio or video. Everything runs on this machine
         with <span className="font-mono text-zinc-300">yt-dlp</span> +{" "}
         <span className="font-mono text-zinc-300">ffmpeg</span> — nothing is
         uploaded anywhere.
@@ -863,7 +872,7 @@ export default function Home() {
             type="text"
             autoComplete="off"
             spellCheck={false}
-            placeholder="Keyword, or YouTube / SoundCloud / TikTok / Instagram URL…"
+            placeholder="Paste link YouTube, TikTok, IG, FB — atau ketik judul/artis..."
             value={command}
             disabled={busy || searching || batchRunning}
             onChange={(event) => {
@@ -918,28 +927,32 @@ export default function Home() {
           </button>
         </div>
         <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5" aria-label="Platform">
-          {PLATFORMS.map((option) => (
+          <span className="shrink-0 font-mono text-[10px] font-medium tracking-widest text-zinc-600">
+            KOMPATIBEL DENGAN
+          </span>
+          {PLATFORMS.map((option) => {
+            const active = (detectedPlatform(command) ?? platform) === option.value;
+            return (
             <button
               key={option.value}
               type="button"
-              aria-pressed={platform === option.value}
-              onClick={() => setPlatform(option.value)}
+              aria-pressed={active}
+              onClick={() => setPlatform((prev) => (prev === option.value ? null : option.value))}
               className={cn(
                 "h-8 shrink-0 rounded-full border px-3 text-xs font-medium transition-colors",
-                platform === option.value
-                  ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
+                active
+                  ? "border-emerald-400/70 bg-emerald-500/10 text-emerald-300 shadow-[0_0_12px_rgba(52,211,153,0.25)]"
                   : "border-line text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100",
               )}
             >
               {option.label}
             </button>
-          ))}
+            );
+          })}
           <span className="min-w-0 text-[11px] text-zinc-600">
-            {platform === "soundcloud"
-              ? "Keyword search runs on SoundCloud"
-              : platform === "tiktok" || platform === "instagram"
-                ? "Paste a URL — keyword search is YouTube/SoundCloud"
-                : "Links auto-detect the platform"}
+            {platform && platform !== "youtube"
+              ? "Paste a URL — keyword search runs on YouTube"
+              : "Links auto-detect the platform"}
           </span>
         </div>
       </motion.div>

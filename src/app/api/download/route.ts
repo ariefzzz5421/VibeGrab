@@ -28,7 +28,7 @@ export async function POST(request: Request) {
     return Response.json(
       {
         error:
-          "Paste a valid https URL from YouTube, SoundCloud, TikTok, or Instagram.",
+          "Paste a valid https URL from YouTube, TikTok, Instagram, or Facebook.",
       },
       { status: 400 },
     );
